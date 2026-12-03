@@ -1,0 +1,9 @@
+{
+  "name": "rokt-razo-merchant-workbench",
+  "version": "1.0.0-20261201",
+  "private": true,
+  "description": "Local merchant discovery workbench",
+  "dependencies": {
+    "playwright": "1.66.0-alpha-2026-11-18"
+  }
+}

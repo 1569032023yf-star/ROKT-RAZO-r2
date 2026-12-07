@@ -63,15 +63,25 @@ let templateUploading = false;
 let replacementImage = null;
 let previewSequence = 0;
 let templateTarget = 'template-html';
+let currentTemplate=sessionStorage.getItem('rokt-open-template')||'';
 const assetCache = new Map();
 const examples = {merchant_name: 'Example Toy Store', contact_name: 'Alex', product_name: 'ROKT & RAZO'};
 const sample = s => s.replace(/\{\{\s*(merchant_name|contact_name|product_name)\s*\}\}/g, (_, key) => examples[key]);
 function templateControls() {
   const locked = !templateLoaded || templateLoading || templateSaving || templateUploading;
+  const version = Number($('template-versions').value);
+  const archived=templateData?.archived===true;
+  for(const id of ['template-catalog','template-name','template-create','template-copy','template-rename','template-archive'])
+    $(id).disabled=locked;
+  $('template-copy').disabled=locked||!version;
   for (const id of ['template-save', 'template-versions', 'template-upload', 'template-replace-upload', 'template-subject', 'template-html', 'template-text']) $(id).disabled = locked;
   $('template-sample').disabled = locked || !templateData?.versions.length;
-  $('template-publish').disabled = locked || !Number($('template-versions').value) ||
-    Number($('template-versions').value) === templateData?.published?.version;
+  const isPublished = version === templateData?.published?.version;
+  $('template-publish').disabled = locked || archived || !version || isPublished;
+  if(archived)for(const id of ['template-save','template-upload','template-replace-upload','template-subject','template-html','template-text'])
+    $(id).disabled=true;
+  $('template-delete').hidden = !Number.isInteger(templateData?.revision);
+  $('template-delete').disabled = locked || !version;
   document.querySelectorAll('[data-template-var]').forEach(control => { control.disabled = locked; });
   document.querySelectorAll('[data-image-action]').forEach(control => { control.disabled = locked; });
   $('template-reload').disabled = templateLoading || templateSaving || templateUploading;
@@ -79,6 +89,13 @@ function templateControls() {
 function templateMessage(message, error=false) {
   $('template-message').textContent = message;
   $('template-message').className = error ? 'error' : 'success';
+  if(error&&window.roktFeedback){
+    window.roktFeedback.show($('template-message'),[{message}],[],()=>{
+      if(/模板名称|同名/.test(message))return {run:()=>window.roktFeedback.focus($('template-name')),label:'去修改名称'};
+      if(/发布失败|正文|图片/.test(message))return {run:()=>window.roktFeedback.focus($('template-html')),label:'检查模板正文'};
+      return null;
+    },{focus:false});
+  }
 }
 function templateFill(v) {
   $('template-subject').value = v?.subject || '';
@@ -91,17 +108,27 @@ async function templateLoad() {
   templateLoading = true;
   templateControls();
   try {
-    const data = await api('/api/templates');
+    const data = await api('/api/templates'+(currentTemplate?'?id='+encodeURIComponent(currentTemplate):''));
+    if(data.catalog){
+      currentTemplate=data.template_id;
+      sessionStorage.setItem('rokt-open-template',currentTemplate);
+      $('template-manager').hidden=false;
+      $('template-catalog').replaceChildren(...data.catalog.map(t=>new Option(t.name+' · '+
+        (t.archived?'已归档':t.published?'已发布':'未发布'),t.template_id)));
+      $('template-catalog').value=data.template_id;
+      $('template-name').value=data.name;
+      $('template-archive').textContent=data.archived?'恢复模板':'归档模板';
+    }
     templateData = data;
-    templateRevision = data.versions[0]?.version || 0;
+    templateRevision = data.revision ?? data.versions[0]?.version ?? 0;
     $('template-versions').innerHTML = data.versions.length
-      ? data.versions.map(v => `<option value="${v.version}">版本 ${v.version} · ${esc(v.created_at)}</option>`).join('')
+      ? data.versions.map(v => `<option value="${v.version}">第 ${v.revision_number||v.version} 版 · ${v.version===data.published?.version?'当前发布':'已保存'}</option>`).join('')
       : '<option value="">暂无保存版本</option>';
     displayedTemplateVersion = $('template-versions').value;
     templateFill(data.versions[0]);
     templateLoaded = true;
-    $('template-publication').textContent = data.published ? `当前使用版本 ${data.published.version}` : '尚未发布模板版本';
-    templateMessage(templateRevision ? `已读取版本 ${templateRevision}` : '填写后可保存草稿。');
+    $('template-publication').textContent = data.archived?'此模板已归档':data.published?'此模板已有发布版本':'尚未发布模板版本';
+    templateMessage(data.versions.length ? '已读取最新保存的版本。' : '填写后可保存草稿。');
     return true;
   } catch (e) { templateMessage('读取模板失败：' + e.message, true); return false; }
   finally { templateLoading = false; templateControls(); }
@@ -119,6 +146,37 @@ async function assetData(id) {
   }
   return assetCache.get(id);
 }
+const previewFrame = $('template-preview');
+let previewResize;
+previewFrame.addEventListener('load', () => {
+  previewResize?.disconnect();
+  const doc = previewFrame.contentDocument;
+  if (doc?.URL !== 'about:srcdoc') return;
+  const body = doc.body;
+  const sheet = new doc.defaultView.CSSStyleSheet();
+  // srcdoc inherits the dashboard CSP, which blocks styles parsed from the HTML.
+  sheet.replaceSync(`
+    html { overflow-wrap: anywhere; }
+    body { margin: 0 !important; padding: 8px; display: flow-root; }
+    table { table-layout: fixed !important; }
+    img { height: auto !important; }
+    pre { white-space: pre-wrap !important; }
+  `);
+  doc.adoptedStyleSheets = [sheet];
+  for (const element of body.querySelectorAll('[style]')) {
+    element.style.cssText = element.getAttribute('style');
+  }
+  for (const element of body.querySelectorAll('table,img')) {
+    const limit = element.style.maxWidth;
+    element.style.setProperty('max-width', limit && limit !== 'none' ? `min(100%, ${limit})` : '100%', 'important');
+  }
+  previewResize = new ResizeObserver(() => {
+    if (!previewFrame.clientWidth) return;
+    previewFrame.style.height = Math.ceil(Math.max(body.getBoundingClientRect().height, body.scrollHeight)) + 'px';
+  });
+  previewResize.observe(body, {box:'border-box'});
+});
+
 async function templatePreview() {
   const sequence = ++previewSequence;
   templateImageList(sequence);
@@ -133,7 +191,8 @@ async function templatePreview() {
     } catch (_) { /* keep unresolved CID visible as a broken image */ }
   }
   if (sequence !== previewSequence) return;
-  $('template-preview').srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; form-action \'none\'">' + html;
+  previewFrame.srcdoc = `<!doctype html>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; form-action 'none'; base-uri 'none'">` + html;
 }
 function templateImageList(sequence) {
   const container = $('template-images');
@@ -203,6 +262,42 @@ $('template-versions').onchange = e => {
   templateFill(templateData.versions.find(v => v.version === Number(displayedTemplateVersion)));
   templateControls();
 };
+function templateDirty(){
+  const selected=templateData?.versions.find(v=>v.version===Number(displayedTemplateVersion));
+  return ['subject','html','text'].some(field=>$(`template-${field}`).value!==(selected?.[field]||''));
+}
+$('template-catalog').onchange=async e=>{
+  if(templateDirty()&&!confirm('切换模板会放弃当前未保存的正文，继续吗？')){
+    e.target.value=currentTemplate;return;
+  }
+  currentTemplate=e.target.value;
+  await templateLoad();
+};
+async function changeTemplate(action){
+  if(templateSaving||templateLoading)return;
+  if(!['rename','restore'].includes(action)&&templateDirty()&&!confirm('此操作会替换当前未保存的正文，继续吗？'))return;
+  if(action==='archive'&&!confirm('归档后，新计划不会再使用此模板。已保存的邮件和定时计划保留。继续吗？'))return;
+  const fields=Object.fromEntries(['subject','html','text'].map(key=>[key,$('template-'+key).value]));
+  templateSaving=true;templateControls();
+  try{
+    const result=await post('/api/template-manage',{action,template_id:currentTemplate,
+      name:$('template-name').value,version:Number($('template-versions').value)});
+    if(action==='rename'){
+      templateData.name=result.name;
+      const option=$('template-catalog').selectedOptions[0];
+      option.textContent=result.name+' · '+(result.archived?'已归档':result.published?'已发布':'未发布');
+      for(const key of Object.keys(fields))$('template-'+key).value=fields[key];
+    }else{
+      currentTemplate=result.template_id;
+      await templateLoad();
+    }
+    document.dispatchEvent(new Event('rokt-template-catalog'));
+    templateMessage(result.name+' · '+({create:'已新建',copy:'已复制为独立草稿',rename:'已重命名',archive:'已归档',restore:'已恢复'}[action]));
+  }catch(error){templateMessage(error.message,true);}
+  finally{templateSaving=false;templateControls();}
+}
+for(const action of ['create','copy','rename'])$('template-'+action).onclick=()=>changeTemplate(action);
+$('template-archive').onclick=()=>changeTemplate(templateData.archived?'restore':'archive');
 $('template-publish').onclick = async () => {
   const version = Number($('template-versions').value);
   if (!version || !confirm(`发布已保存的版本 ${version}？编辑区中尚未保存的更改不会发布。`)) return;
@@ -211,9 +306,37 @@ $('template-publish').onclick = async () => {
   try {
     const receipt = await post('/api/template-publish', {version,expected:templateData.published?.version ?? null});
     templateData.published = receipt;
-    $('template-publication').textContent = `当前使用版本 ${receipt.version}`;
+    window.dispatchEvent(new Event('rokt-template-published'));
+    $('template-publication').textContent = '此模板已有发布版本';
+    if(templateData.catalog)$('template-catalog').selectedOptions[0].textContent=templateData.name+' · 已发布';
+    document.dispatchEvent(new Event('rokt-template-catalog'));
     templateMessage(`已发布版本 ${receipt.version}，新生成的邮件预览使用此版本。`);
   } catch (error) { templateMessage('发布失败，检查所选版本的主题、正文、变量和图片。' + error.message, true); }
+  finally { templateSaving = false; templateControls(); }
+};
+$('template-delete').onclick = async () => {
+  const version = Number($('template-versions').value);
+  if (!version) return;
+  let impact;
+  try{impact=await api('/api/template-delete-impact?version='+version);}
+  catch(error){templateMessage('无法核对删除影响。'+error.message,true);return;}
+  const range=`已保存计划 ${impact.plans} 份，定时条目 ${impact.scheduled} 条，活动 ${impact.activities} 个，发信记录 ${impact.sent} 条，内部测试记录 ${impact.tests} 条`;
+  if(!impact.allowed){
+    templateMessage((impact.published?'这个版本已有发布记录。':'这个版本已有邮件引用。')+range+'。请保留版本，需要停用时可归档模板。',true);
+    return;
+  }
+  if(!confirm('删除这个未发布的草稿？'+range+'。'+(templateDirty()?'编辑区的未保存改动也会丢失。':'')))return;
+  templateSaving = true;
+  templateControls();
+  try {
+    const receipt = await post('/api/template-delete', {version,confirmed:true});
+    document.dispatchEvent(new Event('rokt-template-deleted'));
+    if (await templateLoad()) templateMessage(`已删除模板版本 ${receipt.deleted}。`);
+    else {
+      templateLoaded = false;
+      templateMessage(`版本 ${receipt.deleted} 已删除，模板列表读取失败，请重新读取。`, true);
+    }
+  } catch (error) { templateMessage('删除失败：' + error.message, true); }
   finally { templateSaving = false; templateControls(); }
 };
 function describeQaReceipt(receipt) {
@@ -302,7 +425,7 @@ $('template-save').onclick = async () => {
   templateSaving = true;
   templateControls();
   try {
-    const result = await post('/api/template-save', {revision:templateRevision,
+    const result = await post('/api/template-save', {revision:templateRevision,...(templateData.catalog?{template_id:currentTemplate}:{}),
       subject:$('template-subject').value, html:$('template-html').value, text:$('template-text').value});
     if (await templateLoad()) templateMessage(`已保存草稿版本 ${result.version.version}。`);
     else {

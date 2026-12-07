@@ -32,3 +32,10 @@
 
 .queue-anomalies summary{cursor:pointer;font-size:14px;font-weight:600;line-height:1.6}.queue-anomalies summary:focus-visible{outline:2px solid #3158b7;outline-offset:3px}
 .mail-html-preview{display:block;width:100%;min-height:220px;margin-top:8px;border:1px solid #dce4ec;background:#fff;pointer-events:none}
+.rokt-feedback{padding:12px;margin:10px 0;border:1px solid #93b6a2;border-radius:8px;background:#f0f8f2;color:#203e32;overflow-wrap:anywhere}
+.rokt-feedback[data-blocked="true"]{border-color:#d98270;background:#fff1ed;color:#74281c}
+.rokt-feedback>button{margin-inline-start:12px}
+.rokt-feedback ul{margin:8px 0;padding-inline-start:22px}
+.rokt-feedback li+li{margin-top:5px}
+.rokt-checks{display:flex;flex-wrap:wrap;gap:6px 14px}
+.rokt-focus{outline:3px solid #b05b24!important;outline-offset:3px;scroll-margin:110px}

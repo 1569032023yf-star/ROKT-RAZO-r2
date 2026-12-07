@@ -11,12 +11,27 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email import policy
 from email.utils import format_datetime, make_msgid
+from uuid import uuid4
 
 TEMPLATE_ID = 'rokt-local-main'
 MAX_IMAGE = 2_000_000
 CID_PATTERN = re.compile(r'cid:([0-9a-f]{64})@rokt-local', re.I)
 VARIABLES = re.compile(r'\{\{\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*\}\}')
 EXAMPLES = {'merchant_name': 'Example Toy Store', 'contact_name': 'Alex', 'product_name': 'ROKT & RAZO'}
+BODY_PLACEHOLDER = re.compile(r'\bREPLACE_WITH_[A-Z0-9_]+\b', re.I)
+
+
+def require_customer_body(entry):
+    html = entry.get('html', '')
+    visible = html_module.unescape(re.sub(r'<[^>]*>', '', html))
+    content = '\n'.join((entry.get('body', ''), html_module.unescape(html), visible))
+    markers = {marker.upper() for marker in BODY_PLACEHOLDER.findall(content)}
+    if any(marker.endswith('_ADDRESS') for marker in markers):
+        raise ValueError('邮件正文仍有地址占位符，请在 HTML 和纯文本正文中填写公司实际邮寄地址，保存新版本后重新生成计划。')
+    if markers:
+        raise ValueError('邮件正文仍有未填写的占位符，请补全内容，保存新版本后重新生成计划。')
+    if VARIABLES.search(content+'\n'+entry.get('subject','')) or re.search(r'\{(?:store_name|merchant_name|contact_name|product_name)\}',content):
+        raise ValueError('模板变量还没有替换成实际内容，请在模板中重新插入变量，再生成计划。')
 
 
 class VersionConflict(Exception):
@@ -36,6 +51,9 @@ def _connect(store):
         asset_id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS template_publication (
         template_id TEXT PRIMARY KEY, version INTEGER NOT NULL, published_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS template_deleted_versions (
+        template_id TEXT NOT NULL, version INTEGER NOT NULL, deleted_at TEXT NOT NULL,
+        PRIMARY KEY(template_id, version));
       CREATE TABLE IF NOT EXISTS template_dry_runs (
         message_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS template_qa_runs (
@@ -47,7 +65,14 @@ def _connect(store):
         sent_confirmed INTEGER NOT NULL, reply_message_id TEXT, reply_subject TEXT);
       CREATE TABLE IF NOT EXISTS template_qa_sent_ids (
         message_id TEXT PRIMARY KEY, server_message_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS template_catalog (
+        template_id TEXT PRIMARY KEY, name TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS template_publication_history (
+        template_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(template_id,version));
+      INSERT OR IGNORE INTO template_publication_history SELECT template_id,version FROM template_publication;
     ''')
+    conn.execute('INSERT OR IGNORE INTO template_catalog VALUES(?,?,0)',(TEMPLATE_ID,'默认邮件模板'))
+    conn.commit()
     return conn
 
 
@@ -61,44 +86,171 @@ def _version(row):
             'text': row['text_body'], 'asset_ids': json.loads(row['asset_ids'])}
 
 
-def read(store):
+def _catalog(conn):
+    rows=conn.execute("""SELECT c.*,p.version,p.published_at FROM template_catalog c
+        LEFT JOIN template_publication p USING(template_id) ORDER BY c.archived,c.name,c.template_id""")
+    return [{'template_id':r['template_id'],'name':r['name'],'archived':bool(r['archived']),
+             'published':{'version':r['version'],'published_at':r['published_at']} if r['version'] else None}
+            for r in rows]
+
+
+def read(store, template_id=TEMPLATE_ID):
     with closing(_connect(store)) as conn:
-        rows = conn.execute('SELECT * FROM template_versions WHERE template_id=? ORDER BY version DESC',
-                            (TEMPLATE_ID,)).fetchall()
-        publication = conn.execute('SELECT version,published_at FROM template_publication WHERE template_id=?',
-                                   (TEMPLATE_ID,)).fetchone()
-    return {'template_id': TEMPLATE_ID, 'versions': [_version(r) for r in rows],
-            'published': dict(publication) if publication else None,
-            'production_published': False}
+        conn.execute('BEGIN')
+        catalog=_catalog(conn)
+        selected=next((item for item in catalog if item['template_id']==template_id),None)
+        if selected is None:
+            raise ValueError('找不到该邮件模板。')
+        rows=conn.execute("""SELECT v.*,
+            (SELECT count(*) FROM template_versions n WHERE n.template_id=v.template_id AND n.version<=v.version) AS revision_number
+            FROM template_versions v WHERE v.template_id=? AND NOT EXISTS(SELECT 1 FROM template_deleted_versions d
+            WHERE d.template_id=v.template_id AND d.version=v.version) ORDER BY v.version DESC""",(template_id,)).fetchall()
+        return {**selected,'revision':_revision(conn,template_id),'catalog':catalog,
+                'versions':[{**_version(r),'revision_number':r['revision_number']} for r in rows],
+                'production_published':False}
+
+
+def _revision(conn, template_id):
+    return conn.execute('SELECT coalesce(max(version),0) FROM template_versions WHERE template_id=?',
+                        (template_id,)).fetchone()[0]
+
+
+def _next_version(conn):
+    return conn.execute('SELECT coalesce(max(version),0)+1 FROM template_versions').fetchone()[0]
+
+
+def _record(conn, version):
+    return conn.execute('SELECT v.*,c.archived FROM template_versions v JOIN template_catalog c USING(template_id) WHERE version=?',
+                        (version,)).fetchone()
+
+
+def _deleted(conn, version):
+    return conn.execute('SELECT 1 FROM template_deleted_versions WHERE version=?',(version,)).fetchone() is not None
+
+
+def published_version(store, version):
+    with closing(_connect(store)) as conn:
+        return conn.execute("""SELECT 1 FROM template_publication p JOIN template_catalog c USING(template_id)
+            WHERE p.version=? AND c.archived=0""",(version,)).fetchone() is not None
+
+
+def manage(store, value):
+    action=value.get('action')
+    template_id=value.get('template_id')
+    name=value.get('name')
+    if action in ('create','copy','rename'):
+        if not isinstance(name,str) or not 1<=len(name.strip())<=80 or any(ord(c)<32 for c in name):
+            raise ValueError('请输入 1–80 个字符的模板名称。')
+        name=name.strip()
+    with closing(_connect(store)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        current=conn.execute('SELECT * FROM template_catalog WHERE template_id=?',(template_id,)).fetchone()
+        if not current and action!='create':
+            raise ValueError('找不到该邮件模板。')
+        if action in ('create','copy','rename') and conn.execute(
+                'SELECT 1 FROM template_catalog WHERE name=? COLLATE NOCASE AND template_id<>?',
+                (name,template_id if action=='rename' else '')).fetchone():
+            raise ValueError('已有同名邮件模板，请使用另一个名称。')
+        if action in ('create','copy'):
+            source=None
+            if action=='copy':
+                version=value.get('version')
+                source=_record(conn,version)
+                if not source or source['template_id']!=template_id or _deleted(conn,version):
+                    raise ValueError('请选择要复制的已保存版本。')
+            template_id='rokt-local-'+uuid4().hex
+            conn.execute('INSERT INTO template_catalog VALUES(?,?,0)',(template_id,name))
+            if source:
+                conn.execute('INSERT INTO template_versions VALUES(?,?,?,?,?,?,?)',
+                    (template_id,_next_version(conn),_now(),source['subject'],source['html'],source['text_body'],source['asset_ids']))
+        elif action=='rename':
+            conn.execute('UPDATE template_catalog SET name=? WHERE template_id=?',(name,template_id))
+        elif action in ('archive','restore'):
+            conn.execute('UPDATE template_catalog SET archived=? WHERE template_id=?',(int(action=='archive'),template_id))
+        else:
+            raise ValueError('无法识别此模板操作。')
+    return read(store,template_id)
+
+
+def _impact(conn, version, business_db):
+    row=_record(conn,version)
+    if not row or _deleted(conn,version):
+        raise ValueError('找不到该模板版本，请重新读取。')
+    template_id=row['template_id']
+    current=conn.execute('SELECT 1 FROM template_publication WHERE template_id=? AND version=?',(template_id,version)).fetchone()
+    published=conn.execute('SELECT 1 FROM template_publication_history WHERE template_id=? AND version=?',(template_id,version)).fetchone()
+    tests=conn.execute('SELECT count(*) FROM template_qa_runs WHERE template_version=?',(version,)).fetchone()[0]
+    plans=scheduled=sent=activities=0
+    if business_db:
+        tables={r[0] for r in business_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        reference=template_id+'@'+str(version)
+        if 'dashboard_mail_preview' in tables:
+            matching=business_db.execute("""SELECT DISTINCT p.id FROM dashboard_mail_preview p, json_each(p.entries) e
+                WHERE json_extract(e.value,'$.template')=? OR
+                (json_extract(e.value,'$.template_id')=? AND json_extract(e.value,'$.version')=?)""",
+                (reference,template_id,version)).fetchall()
+            plans=len(matching)
+        if 'dashboard_mail_dispatch' in tables:
+            scheduled=business_db.execute("""SELECT count(*) FROM dashboard_mail_dispatch
+                WHERE json_extract(snapshot,'$.template')=? OR
+                (json_extract(snapshot,'$.template_id')=? AND json_extract(snapshot,'$.version')=?)""",
+                (reference,template_id,version)).fetchone()[0]
+        if 'dashboard_outreach' in tables:
+            activities=business_db.execute("SELECT count(*) FROM dashboard_outreach WHERE json_extract(rules,'$.version')=?",
+                                           (version,)).fetchone()[0]
+        if 'send_log' in tables:
+            sent=business_db.execute('SELECT count(*) FROM send_log WHERE template_id=?',(reference,)).fetchone()[0]
+    return {'allowed':not (current or published or tests or plans or scheduled or sent or activities),'current':bool(current),
+            'published':bool(published),'tests':tests,'plans':plans,'scheduled':scheduled,'sent':sent,'activities':activities}
+
+
+def delete_impact(store, version, business_db):
+    with closing(_connect(store)) as conn:
+        return _impact(conn,version,business_db)
+
+
+def delete_version(store, value, business_db=None):
+    version=value.get('version')
+    if type(version) is not int or version<1 or value.get('confirmed') is not True:
+        raise ValueError('请先核对影响并确认删除草稿。')
+    with closing(_connect(store)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if not _impact(conn,version,business_db)['allowed']:
+            raise VersionConflict('这个版本已有发布或邮件记录，请保留版本，必要时归档模板。')
+        row=_record(conn,version)
+        conn.execute('INSERT INTO template_deleted_versions VALUES(?,?,?)',(row['template_id'],version,_now()))
+    return {'deleted':version}
 
 
 def save(store, value):
-    if set(value) != {'revision', 'subject', 'html', 'text'} or type(value['revision']) is not int:
+    if set(value)-{'template_id','revision','subject','html','text'} or type(value.get('revision')) is not int:
         raise ValueError('invalid template')
-    if any(not isinstance(value[k], str) for k in ('subject', 'html', 'text')):
+    if any(not isinstance(value.get(k), str) for k in ('subject', 'html', 'text')):
         raise ValueError('invalid fields')
     if len(value['subject']) > 998 or any(c in value['subject'] for c in '\r\n'):
         raise ValueError('invalid subject')
     if len(value['html'].encode('utf-8')) > 150000 or len(value['text'].encode('utf-8')) > 150000:
         raise ValueError('template too large')
+    template_id=value.get('template_id',TEMPLATE_ID)
     assets = sorted(set(x.lower() for x in CID_PATTERN.findall(value['html'])))
     conn = _connect(store)
     try:
         conn.execute('BEGIN IMMEDIATE')
-        current = conn.execute('SELECT COALESCE(MAX(version),0) FROM template_versions WHERE template_id=?',
-                               (TEMPLATE_ID,)).fetchone()[0]
+        if not conn.execute('SELECT 1 FROM template_catalog WHERE template_id=? AND archived=0',(template_id,)).fetchone():
+            raise VersionConflict('模板已归档，请先恢复再编辑。')
+        current = _revision(conn,template_id)
         if current != value['revision']:
             raise VersionConflict('模板已在其他页面修改，请刷新并比较后再保存。')
         for asset in assets:
             if not conn.execute('SELECT 1 FROM template_assets WHERE asset_id=?', (asset,)).fetchone():
                 raise ValueError('missing image')
-        new_version = current + 1
+        new_version = _next_version(conn)
         conn.execute('INSERT INTO template_versions VALUES(?,?,?,?,?,?,?)',
-                     (TEMPLATE_ID, new_version, _now(), value['subject'], value['html'],
+                     (template_id, new_version, _now(), value['subject'], value['html'],
                       value['text'], json.dumps(assets)))
         conn.commit()
         row = conn.execute('SELECT * FROM template_versions WHERE template_id=? AND version=?',
-                           (TEMPLATE_ID, new_version)).fetchone()
+                           (template_id, new_version)).fetchone()
         return {'version': _version(row), 'production_published': False}
     except Exception:
         conn.rollback()
@@ -145,7 +297,7 @@ def asset(store, asset_id):
     return {'asset_id': asset_id, 'mime': row['mime'], 'data': base64.b64encode(row['bytes']).decode('ascii')}
 
 
-def render(store, version, variables):
+def render(store, version, variables, *, allow_deleted=False):
     if type(version) is not int or version < 1:
         raise ValueError('invalid template version')
     def substitute(value, *, html=False):
@@ -158,8 +310,10 @@ def render(store, version, variables):
             raise ValueError('invalid template variable')
         return VARIABLES.sub(replace, value)
     with closing(_connect(store)) as conn:
-        row = conn.execute('SELECT * FROM template_versions WHERE template_id=? AND version=?',
-                           (TEMPLATE_ID, version)).fetchone()
+        conn.execute('BEGIN')
+        if not allow_deleted and _deleted(conn,version):
+            raise ValueError('该模板版本已删除，请选择其他版本。')
+        row = _record(conn,version)
         if row is None:
             raise ValueError('unknown template version')
         subject = substitute(row['subject'])
@@ -182,7 +336,7 @@ def render(store, version, variables):
             if image['mime'] not in ('image/png', 'image/jpeg', 'image/gif', 'image/webp'):
                 raise ValueError('invalid image type')
             images.append((asset_id, image['mime'], image['bytes']))
-    return {'template_id':TEMPLATE_ID, 'version':version, 'generated_at':_now(), 'asset_ids':ids,
+    return {'template_id':row['template_id'], 'version':version, 'generated_at':_now(), 'asset_ids':ids,
             'subject':subject, 'body':body, 'html':html}, images
 
 
@@ -194,14 +348,21 @@ def publish(store, value):
     render(store, version, EXAMPLES)
     with closing(_connect(store)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
+        if _deleted(conn,version):
+            raise ValueError('该模板版本已删除，请选择其他版本。')
+        row=_record(conn,version)
+        if row['archived']:
+            raise VersionConflict('模板已归档，请先恢复再发布。')
+        template_id=row['template_id']
         current = conn.execute('SELECT version,published_at FROM template_publication WHERE template_id=?',
-                               (TEMPLATE_ID,)).fetchone()
+                               (template_id,)).fetchone()
         if current and current['version'] == version:
             return dict(current)
         if (current['version'] if current else None) != value['expected']:
             raise VersionConflict('使用中的模板版本已改变，请重新读取后发布。')
         at = _now()
-        conn.execute('INSERT OR REPLACE INTO template_publication VALUES(?,?,?)', (TEMPLATE_ID,version,at))
+        conn.execute('INSERT OR REPLACE INTO template_publication VALUES(?,?,?)', (template_id,version,at))
+        conn.execute('INSERT OR IGNORE INTO template_publication_history VALUES(?,?)',(template_id,version))
     return {'version':version, 'published_at':at}
 
 

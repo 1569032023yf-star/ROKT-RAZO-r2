@@ -10,19 +10,26 @@ import ssl
 
 from development.local_dashboard_v3_candidate import template_qa, templates
 from inventory_source.mail_account import PROFILE
+from merchant_workspace import archive_id
 
 
 def _outbound(mail, merchant_id):
     with closing(mail.connect()) as db:
-        return [dict(row) for row in db.execute('''
+        if archive_id(merchant_id):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dashboard_merchant_lead_links'").fetchone():
+                return []
+            link = 'SELECT lead_id FROM dashboard_merchant_lead_links WHERE merchant_key=?'
+        else:
+            link = 'SELECT linked_lead_id FROM lead_discovery_results WHERE id=?'
+        return [dict(row) for row in db.execute(f'''
             SELECT s.id,s.lead_id,s.email,s.subject,s.sent_at,s.message_id,
                    (SELECT count(*) FROM send_log receipt
                     WHERE receipt.status='sent' AND receipt.message_id=s.message_id) message_id_count,
                    coalesce(nullif(p.rendered_text_body,''),p.body_text,'') body
-            FROM lead_discovery_results m JOIN send_log s ON s.lead_id=m.linked_lead_id
+            FROM send_log s
             LEFT JOIN final_send_plan p ON p.id=s.plan_entry_id AND p.lead_id=s.lead_id
                  AND lower(p.recipient_email)=lower(s.email)
-            WHERE m.id=? AND s.status='sent'
+            WHERE s.lead_id=({link}) AND s.status='sent'
             ORDER BY s.sent_at DESC,s.id DESC
         ''',(merchant_id,))]
 

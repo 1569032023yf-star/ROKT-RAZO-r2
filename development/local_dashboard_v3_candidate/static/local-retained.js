@@ -16,7 +16,7 @@ async function loadLocalHistoricalCities() {
     const result = await api('/api/historical-saved-cities');
     if (request !== localHistoricalRequest) return;
     localHistoricalPanel.innerHTML = '<h3>已补充的历史商家</h3><p class="hint">仅列出本机保存过补充的资料；不是城市商家总数。即使历史来源暂时不可用，也可查看原始快照和补充历史。</p>' +
-      (result.items.map(item => `<div class="key-value"><span>${esc(item.place.official)}, ${esc(item.place.state)} · 本机保存 ${val(item.count)} 条</span><button class="secondary" data-local-historical="${esc(item.place.id)}">查看快照</button></div>`).join('') || '<p>暂无本机补充记录。</p>');
+      (result.items.map(item => `<div class="key-value"><span>${esc(item.place.official)}, ${esc(item.place.state)} · 本机保存 ${val(item.count)} 条</span><button class="secondary" data-local-historical="${esc(item.place.id)}">查看快照</button></div>`).join('') || '<p>暂无此类本机补充快照。</p>') + '<button class="secondary" data-view="cities">按州和城市查历史档案</button>';
   } catch (error) {
     if (request === localHistoricalRequest) localHistoricalPanel.innerHTML = `<div class="error">本机历史补充读取失败，数量未知：${esc(error.message)}</div>`;
   }
@@ -110,10 +110,14 @@ document.addEventListener('click', event => {
   state.rsearch = state.reason = '';
   $('local-retained-search').value = '';
   $('local-retained-reason').value = '';
-  $('local-retained-title').textContent = city.name_status === 'recorded' ?
+  const title = $('local-retained-title');
+  title.textContent = city.name_status === 'recorded' ?
     `${city.city}, ${city.state} · 城市编号 ${city.city_id}` : `城市编号 ${city.city_id} · 名称${city.name_status === 'conflict' ? '存在冲突' : '未保存'}`;
   $('local-retained-content').append(savedPanel, notesPanel);
   $('local-retained-detail').hidden = false;
+  title.tabIndex = -1;
+  title.focus({preventScroll: true});
+  title.scrollIntoView({block: 'start'});
   localSourcePage = 1;
   loadLocalSource(city.city_id);
   loadSavedRetained(city.city_id);

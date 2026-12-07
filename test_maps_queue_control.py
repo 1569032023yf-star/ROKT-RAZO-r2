@@ -60,6 +60,55 @@ class QueueControlTests(unittest.TestCase):
 
 
 class QueueControlApiTests(unittest.TestCase):
+    def test_stopped_verification_keeps_partial_results_and_waits_for_resume(self):
+        from inventory_tasks import InventoryTasks, places
+        from merchant_enrichment import MerchantEnrichment
+        from test_maps_workflow import map_merchant
+
+        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tasks=InventoryTasks(root/'inventory')
+        maps=MapsWorkflow(tasks,MerchantEnrichment(tasks.path,root/'evidence.sqlite3'))
+        cities=[p['id'] for name in ('Quincy','Sequim') for p in places.load() if p['name']==name and p['state']=='WA']
+        key=str(uuid4())
+        maps.submit_batch(key,cities)
+        maps.pause_queue()
+        merchant=map_merchant(key='partial-result',city='Quincy')
+        merchant['raw_payload']['detail_status']='parse_incomplete'
+        query={'query_family':'toy store','query':'toy store Quincy WA','snapshot_id':'snapshot',
+               'status':'access_blocked','terminal_evidence':'unconfirmed','results_count':1}
+        capture={'status':'access_blocked','requested_families':['toy store','book store','gift shop'],
+                 'queries':[query],'results':[merchant],'query_runs':[{**query,'results':[merchant],
+                  'raw_observations':[{'detail_navigation':{'http_status':429},
+                                       'detail_error':'VERIFICATION_REQUIRED'}]}]}
+        with closing(maps._db()) as db, db:
+            db.execute("UPDATE dashboard_map_tasks SET status='failed',phase='saving_results',collector_json=? WHERE id=?",
+                       (json.dumps(capture),key))
+            db.execute("""INSERT INTO job_runs(run_id,stage,business_date,status,process_id,dry_run,finished_at,error)
+                          VALUES(?,'inventory_maps','2026-12-04','failed',1,0,'time','VERIFICATION_REQUIRED')""",(key,))
+            task=db.execute("""SELECT t.*,q.city,q.state FROM dashboard_map_tasks t JOIN retail_city_queue q
+                               ON q.id=t.city_id WHERE t.id=?""",(key,)).fetchone()
+            maps._save_results(db,task,capture)
+        self.assertFalse(maps.run_receipts(key)['partial_skip']['allowed'])
+        maps._progress(key,{**query,'phase':'maps_query_started'})
+        maps._progress(key,{**query,'phase':'maps_query_finished'})
+        proof=maps.run_receipts(key)['partial_skip']
+        self.assertTrue(proof['allowed'],proof)
+        self.assertEqual(proof['saved_count'],1)
+        self.assertEqual([x['category'] for x in proof['gaps']],['toy store','book store','gift shop'])
+        maps.active_request_id=key
+        with self.assertRaises(ValueError):
+            maps.skip_saved_conflict(key)
+        maps.active_request_id=None
+        maps.skip_saved_conflict(key)
+        receipt=maps.run_receipts(key)
+        self.assertEqual(receipt['status'],'skipped')
+        self.assertEqual(receipt['saved_count'],1)
+        self.assertEqual(receipt['receipts'][0]['status'],'failed')
+        self.assertEqual(receipt['partial_skip_receipt']['http_status'],429)
+        self.assertEqual(maps.queue_head()['city'],'Sequim')
+        self.assertTrue(maps.pause_file.exists())
+        self.assertFalse(maps.process_one())
+
     def test_http_pause_and_resume_respect_failed_head(self):
         from inventory_tasks import InventoryTasks, places, bd_db
         from merchant_enrichment import MerchantEnrichment

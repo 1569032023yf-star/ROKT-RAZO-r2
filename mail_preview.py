@@ -124,10 +124,12 @@ class MailPreview:
             return [dict(id=r['id'],created=r['created'],entries=json.loads(r['entries']))
                     for r in db.execute("SELECT * FROM dashboard_mail_preview ORDER BY rowid DESC")]
 
-    def create(self, data, *, enrichment=None):
+    def create(self, data, *, enrichment=None, workspace=None, validate=None, diagnose=False):
+        from merchant_workspace import archive_id
         ids = data.get('merchants')
         key = data.get('id')
-        if not isinstance(key,str) or str(UUID(key))!=key or not isinstance(ids,list) or not ids or not all(type(i) is int for i in ids) or len(set(ids))!=len(ids):
+        if not isinstance(key,str) or str(UUID(key))!=key or not isinstance(ids,list) or not ids or not all(
+                type(i) is int or (workspace is not None and archive_id(i)) for i in ids) or len(set(ids))!=len(ids):
             raise ValueError("请选择有效商家")
         from development.local_dashboard_v3_candidate import templates
         requested = data.get('template_version')
@@ -143,29 +145,71 @@ class MailPreview:
             if previous:
                 if json.loads(previous[0]) not in (ids,selection):
                     raise ValueError("计划编号已使用")
-                return {"id":key}
+                return {"issues":[]} if diagnose else {"id":key}
             version=requested
             if version is None and self.store is not None:
-                publication=templates.read(self.store)['published']
+                metadata=templates.read(self.store)
+                publication=metadata['published'] if not metadata['archived'] else None
                 version=publication['version'] if publication else None
             entries=[]
+            issues=[]
+            def record_issue(error, merchant=None, target='merchant'):
+                if not diagnose:
+                    raise error
+                issues.append({'message':str(error),'merchant':merchant,'target':target})
+            recipients = set()
             for merchant in ids:
-                c=self.contact(db,merchant)
-                if enrichment and merchant in enrichment:
-                    from merchant_workspace import with_public_contact
-                    c=with_public_contact({**c,'enrichment':enrichment[merchant]})
-                if not c['email']:
-                    raise ValueError(c['business_name']+" 缺少收件邮箱")
+                try:
+                    if archive_id(merchant):
+                        if not workspace.archive.is_file():
+                            raise ValueError('未找到商家资料，请刷新列表。')
+                        with closing(workspace._archive()) as archive:
+                            c = workspace.archive_contact(db,archive,merchant)
+                    else:
+                        c=self.contact(db,merchant)
+                    if enrichment and merchant in enrichment:
+                        from merchant_workspace import with_public_contact
+                        c=with_public_contact({**c,'enrichment':enrichment[merchant]})
+                    if not c['email']:
+                        raise ValueError(c['business_name']+" 缺少收件邮箱")
+                except ValueError as error:
+                    record_issue(error,merchant)
+                    continue
+                recipient = c['email'].strip().casefold()
+                if recipient in recipients:
+                    record_issue(ValueError(c['business_name']+' 与本批其他商家使用同一个邮箱。'),merchant)
+                    continue
+                recipients.add(recipient)
                 name=c['business_name']
                 subject=f"Retail partnership inquiry for {name}"
                 body=f"Hello {name} team,\n\nWho is the best person to contact about retail partnerships at your store?\n\nThank you,\nROKT & RAZO"
                 snapshot={'template_id':TEMPLATE,'version':1,'generated_at':datetime.now(timezone.utc).isoformat(),
                           'subject':subject,'body':body,'html':'<pre>'+escape(body)+'</pre>', 'asset_ids':[]}
                 if version:
-                    snapshot,_=templates.render(self.store, version, {'merchant_name':name,
-                        'contact_name':c['contact_name'], 'product_name':product_name.strip()})
+                    try:
+                        snapshot,_=templates.render(self.store, version, {'merchant_name':name,
+                            'contact_name':c['contact_name'], 'product_name':product_name.strip()})
+                    except ValueError as error:
+                        detail=str(error)
+                        reason={'invalid template version':'模板版本无效','unknown template version':'找不到所选模板版本',
+                                'subject, HTML and text are required':'模板需填写主题、HTML 和纯文本正文',
+                                'invalid subject':'邮件主题格式无效',
+                                'image snapshot mismatch':'模板图片版本不一致','too many sample images':'模板图片过多',
+                                'image unavailable or changed':'模板图片缺失或已变化','invalid image type':'模板图片格式无效',
+                                'invalid template variable':'模板变量内容无效',
+                                '请填写邮件变量 product_name':'请填写产品名称',
+                                '请填写邮件变量 contact_name':'商家缺少联系人姓名'}.get(detail,detail)
+                        target='product' if detail.endswith(' product_name') else 'merchant' if detail.endswith(' contact_name') else 'template'
+                        record_issue(ValueError(name+' · '+reason),merchant,target)
                 entries.append({**snapshot,'merchant_id':merchant,'city':c['city'],'merchant':name,'to':c['email'],
                                 'template':snapshot['template_id']+'@'+str(snapshot['version'])})
+            if diagnose:
+                if validate:
+                    validate(db, entries, key, record_issue=record_issue)
+                db.rollback()
+                return {'issues':issues}
+            if validate:
+                validate(db, entries, key)
             db.execute("INSERT INTO dashboard_mail_preview(id,selection,entries) VALUES(?,?,?)",
                        (key,json.dumps(selection),json.dumps(entries)))
             return {"id":key}

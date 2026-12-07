@@ -78,17 +78,25 @@ async function loadCityAudit(city) {
   }
 }
 document.addEventListener('click', e => {
-  if (e.target.closest('[data-view="history"]')) { inventoryHistoryPage = 1; loadInventoryHistory(null); loadHistoricalReports(); }
+  if (e.target.closest('[data-view="history"]')) {
+    inventoryHistoryPage = 1; loadInventoryHistory(null); loadHistoricalReports();loadLegacyBatchFiles();
+  }
   if (e.target.closest('[data-detail="runs"]') && state.selected) { cityHistoryPage = 1; loadInventoryHistory(state.selected); }
   if (e.target.closest('[data-detail="queries"]') && state.selected) { cityAuditPage = 1; loadCityAudit(state.selected); }
 });
 
 let legacyBatchPage = 1, legacyBatchRequest = 0, legacyBatchFilter = null;
 async function loadLegacyBatchFiles() {
+  const select=$('legacy-batch-file'),button=$('legacy-batch-filter').querySelector('button');
+  const previous=select.value;
+  button.disabled=true;
+  $('legacy-batch-note').textContent='正在读取批次目录…';
   try {
     const result = await api('/api/history-batches');
-    $('legacy-batch-file').innerHTML = result.files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
-    $('legacy-batch-note').textContent = '选择快照并读取；文件可能记录同一批商家。';
+    select.innerHTML = result.files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+    if(result.files.includes(previous))select.value=previous;
+    button.disabled=!result.files.length;
+    $('legacy-batch-note').textContent = result.files.length?'选择快照并读取；文件可能记录同一批商家。':'当前没有可读取的历史批次文件。';
   } catch (e) { $('legacy-batch-note').textContent = '批次目录读取失败：' + e.message; }
 }
 async function loadLegacyBatch() {
@@ -98,7 +106,7 @@ async function loadLegacyBatch() {
   try {
     const result = await api('/api/history-batch?' + q);
     if (request !== legacyBatchRequest) return;
-    $('legacy-batch-note').textContent = `${result.filename} · 筛选结果 ${result.total} 条；运行时间、运行编号及运行性质未知。不同文件可能重复，商家资料未重新核实。`;
+    $('legacy-batch-note').textContent = `${result.filename} · ${result.archived?'来自本机已导入档案 · ':''}筛选结果 ${result.total} 条；运行时间、运行编号及运行性质未知。不同文件可能重复，商家资料未重新核实。`;
     $('legacy-batch-records').innerHTML = result.items.map(m => `<article class="merchant"><div class="merchant-head"><strong>${esc(m.name || '名称未记录')}</strong><span class="badge">旧文件记录</span></div><div class="facts"><div>原始城市：${esc(m.city || '未记录')}</div><div>原始州：${esc(m.state || '未记录')}</div><div>电话：${esc(m.phone || '未记录')}</div><div>来源：${link(m.source)}</div><div>已存网站：${link(m.website)}</div><div>已存邮箱（未验证）：${esc(m.official_email || m.existing_email || '未记录')}</div><div>来源证据：${link(m.evidence_url)}</div><div>旧状态：${esc(m.status || '未记录')}</div><div>关联旧记录编号：${val(m.existing_lead_id)}</div></div></article>`).join('') || '<div class="empty">本文件中没有匹配的资料，不代表没有历史搜索。</div>';
     $('legacy-batch-pages').textContent = `第 ${result.page} / ${Math.max(1, Math.ceil(result.total / result.page_size))} 页`;
     $('legacy-batch-prev').disabled = result.page <= 1;
@@ -106,7 +114,7 @@ async function loadLegacyBatch() {
   } catch (e) {
     if (request !== legacyBatchRequest) return;
     $('legacy-batch-note').textContent = '快照读取失败，数量未知：' + e.message;
-    $('legacy-batch-records').innerHTML = '';
+    $('legacy-batch-records').innerHTML = '<button type="button" class="secondary" data-tool="merchants">打开已接入的商家资料</button>';
     $('legacy-batch-prev').disabled = $('legacy-batch-next').disabled = true;
   }
 }
@@ -118,4 +126,3 @@ $('legacy-batch-filter').addEventListener('submit', event => {
 });
 $('legacy-batch-prev').addEventListener('click', () => {legacyBatchPage--; loadLegacyBatch();});
 $('legacy-batch-next').addEventListener('click', () => {legacyBatchPage++; loadLegacyBatch();});
-loadLegacyBatchFiles();

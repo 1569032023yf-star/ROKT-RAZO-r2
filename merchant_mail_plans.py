@@ -83,7 +83,7 @@ def dispatch_internal(mail, settings, plan_id, confirmed):
     run = _matching_run(entry,_qa_runs(mail))
     if run:
         return {**_receipt(run),'replayed':True}
-    prepared, images = templates.render(mail.store,entry['version'],templates.EXAMPLES)
+    prepared, images = templates.render(mail.store,entry['version'],templates.EXAMPLES,allow_deleted=True)
     if not template_qa.same_snapshot(entry,prepared):
         raise ValueError('原计划快照与模板版本不符，未发送。')
     return template_qa.send_prepared(mail.store,mail.path,settings,TEST_RECIPIENT,entry,images)

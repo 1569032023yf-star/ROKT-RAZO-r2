@@ -4,12 +4,103 @@ City attribution requires an unambiguous ID in the recorded stage trace.
 Historic stage counters do not establish the number of newly found merchants.
 """
 import json
+from collections import Counter
+from ntpath import basename
 import re
 from pathlib import Path
-from . import data
+from . import data, places
 
 LEGACY_BATCHES = ('p16_batch30.json', 'p16_laneA_batch1.json', 'p16_laneA_batch2.json',
                   'p16_laneA_batch3.json', 'p17_batch1.json', 'p17_batch2.json', 'p17_batch3.json')
+
+
+def archived_batch_sources(db, output):
+    archived = {}
+    for row in db.execute("SELECT source_id,json_extract(payload,'$.path') path FROM sources"):
+        filename = basename(row['path'] or '')
+        if filename in LEGACY_BATCHES:
+            archived.setdefault(filename,[]).append(row['source_id'])
+    return archived, [name for name in LEGACY_BATCHES if name in archived or (output/name).is_file()]
+
+
+def archive_record(row):
+    raw=json.loads(row['payload'])['raw_fields']
+    result={key:raw.get(key) for key in ('city','state','formatted_address','phone','source',
+        'contact_form_url','evidence_url','collected_at','status','existing_lead_id')}
+    result.update(id=row['record_id'],store_name=raw.get('store_name') or raw.get('business_name') or raw.get('name'),
+                  official_website=raw.get('official_website') or raw.get('website'),
+                  email=raw.get('official_email') or raw.get('email') or raw.get('existing_email'))
+    return result
+
+
+def archive_page(items,page):
+    if not 1<=page<=10000:
+        raise ValueError('页码无效')
+    return {'items':items[(page-1)*25:page*25],'page':page,'page_size':25,'total':len(items),
+            'observed_at':data.now(),'archived':True}
+
+
+def archived_batch(db,source_ids,filename,page,city,state):
+    if len(city)>100 or len(state)>20:
+        raise ValueError('筛选范围无效')
+    slots=','.join('?' for _ in source_ids)
+    items=[]
+    for row in db.execute(f'''SELECT record_id,payload FROM records WHERE record_id IN (
+            SELECT record_id FROM refs WHERE source_id IN ({slots})) ORDER BY record_id''',source_ids):
+        item=archive_record(row)
+        if city.casefold() not in str(item['city'] or '').casefold():
+            continue
+        if state and state.strip().casefold()!=str(item['state'] or '').strip().casefold():
+            continue
+        items.append({**item,'name':item['store_name'],'website':item['official_website'],'official_email':item['email']})
+    return {**archive_page(items,page),'filename':filename}
+
+
+RAW_LOCATIONS = """SELECT record_id,payload,json_extract(payload,'$.raw_fields.city') city,
+                   json_extract(payload,'$.raw_fields.state') state FROM records"""
+
+
+def archived_location_counts(db):
+    return [dict(row) for row in db.execute(f'''SELECT city,state,count(*) count
+        FROM ({RAW_LOCATIONS}) GROUP BY city,state''')]
+
+
+def archived_unassigned(db):
+    index=Counter((p['state'],places.key(p['name'])) for p in places.load())
+    groups=[]
+    for row in archived_location_counts(db):
+        city,state=str(row['city'] or ''),str(row['state'] or '')
+        count=index[state.strip().upper(),places.key(city)]
+        if count!=1:
+            reason='missing_location' if not city.strip() or not state.strip() else 'ambiguous' if count>1 else 'unmatched'
+            groups.append({**row,'reason':reason})
+    groups.sort(key=lambda row:(-row['count'],str(row['state']),str(row['city'])))
+    return {'groups':groups,'total':sum(row['count'] for row in groups),'observed_at':data.now(),'archived':True}
+
+
+def archived_city(db,place_id,page,search,reason):
+    if len(search)>100 or reason not in ('','email','website'):
+        raise ValueError('筛选无效')
+    place=places.unambiguous(place_id)
+    search=search.strip().casefold()
+    items=[]
+    location_count=0
+    for row in db.execute(f'SELECT * FROM ({RAW_LOCATIONS}) WHERE upper(trim(state))=? ORDER BY record_id',(place['state'],)):
+        if places.key(str(row['city'] or ''))!=places.key(place['name']):
+            continue
+        location_count+=1
+        item=archive_record(row)
+        if search and search not in str(item['store_name'] or '').casefold() and search!=item['id']:
+            continue
+        if reason=='email' and item['email'] or reason=='website' and data.website_candidate(item['official_website'])=='candidate':
+            continue
+        items.append(item)
+    return {**archive_page(items,page),'place':place,'location_count':location_count}
+
+
+def archived_raw_group(db,city,state,page):
+    rows=db.execute(f'SELECT * FROM ({RAW_LOCATIONS}) WHERE city IS ? AND state IS ? ORDER BY record_id',(city,state))
+    return archive_page([archive_record(row) for row in rows],page)
 
 
 def _record(row):

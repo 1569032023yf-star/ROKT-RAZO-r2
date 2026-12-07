@@ -1,3 +1,29 @@
+#view-overview .overview-cards{display:grid;gap:16px;min-width:0}
+.overview-totals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.overview-totals .panel{margin:0;background:#f4f8ff;border:1px solid #d6e3fb;border-radius:12px}
+.overview-cards h2{margin:0;font-size:17px}
+.overview-totals strong,.overview-hero strong{display:block;color:#183c86;font-size:clamp(28px,4vw,47px);font-weight:750;line-height:1.18;font-variant-numeric:tabular-nums}
+.overview-totals p,.overview-meta{margin:4px 0;font-size:13px;color:#516382;overflow-wrap:anywhere}
+.overview-heading,.overview-hero{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.overview-heading span{color:#244f9a;background:#edf4ff;padding:3px 9px;border-radius:14px}
+body:has(#view-overview:not([hidden])) :is(#connection,#freshness,#notice,.environment-note){display:none}
+.overview-hero{justify-content:flex-start;align-items:baseline;margin:10px 0 3px}
+.overview-cards progress{width:100%;height:14px;accent-color:#315fc4}
+.overview-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr));gap:8px;margin:8px 0}
+.overview-metrics .key-value{display:flex;flex-direction:column-reverse;align-items:flex-start;gap:2px;margin:0;padding:8px;border-radius:6px;background:#f5f7fc}
+.overview-metrics strong{font-size:20px}
+#overview-map-issue{background:#fff4e1;border:1px solid #edd6a7;padding:10px;margin:10px 0;border-radius:8px;overflow-wrap:anywhere}
+#overview-map-issue summary{cursor:pointer}
+.rokt-feedback{padding:12px;margin:10px 0;border:1px solid #93b6a2;border-radius:8px;background:#f0f8f2;color:#203e32;overflow-wrap:anywhere}
+.rokt-feedback[data-blocked="true"]{border-color:#d98270;background:#fff1ed;color:#74281c}
+.rokt-feedback>button{margin-inline-start:12px}
+.rokt-feedback ul{margin:8px 0;padding-inline-start:22px}
+.rokt-feedback li+li{margin-top:5px}
+.rokt-checks{display:flex;flex-wrap:wrap;gap:6px 14px}
+.rokt-focus{outline:3px solid #b05b24!important;outline-offset:3px;scroll-margin:110px}
+@media(max-width:760px){.overview-totals{grid-template-columns:1fr}}
+#overview-map-cities{margin:0 0 12px}
+#overview-map-cities summary,#view-overview>details>summary{cursor:pointer}
 #view-workbench {--ink:#243a36;--muted:#71817b;--line:#e3e8e3;--green:#245d4c;--paper:#f5f6f2}
 #view-workbench *{box-sizing:border-box}
 #view-workbench {margin:0;background:var(--paper);color:var(--ink);font:14px/1.6 Inter,"PingFang SC",-apple-system,sans-serif}
@@ -157,3 +183,6 @@
 #view-workbench .completed-city-panel .city-list button{display:grid;gap:1px;text-align:left;white-space:normal}
 #view-workbench .verify-contact input{display:inline-block;margin:4px 8px 8px 0;width:15px}
 @media(max-width:500px){#view-workbench .merchant-metrics.metrics{grid-template-columns:minmax(0,1fr)}}
+
+.overview-pause-reason { padding: .85rem 1rem; background: #fff0d6; border-left: 4px solid #bf7b23; border-radius: .35rem; font-weight: 650; overflow-wrap: anywhere; }
+#template-manager { margin-bottom: 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line, #d9e0ec); }

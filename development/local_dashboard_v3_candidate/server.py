@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+from contextlib import closing
 import sqlite3
 import threading
 import re
@@ -351,7 +352,10 @@ def handler(app):
                 elif parsed.path == '/api/draft':
                     result = app.draft()
                 elif parsed.path == '/api/templates':
-                    result = templates.read(app.store)
+                    result = templates.read(app.store,one('id',templates.TEMPLATE_ID))
+                elif parsed.path == '/api/template-delete-impact':
+                    with closing(sqlite3.connect(app.db.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+                        result=templates.delete_impact(app.store,int(one('version')),db)
                 elif parsed.path == '/api/template-asset':
                     result = templates.asset(app.store, one('id'))
                 elif parsed.path == '/api/template-sample':
@@ -391,6 +395,20 @@ def handler(app):
                     result = templates.save(app.store, value)
                 elif self.path == '/api/template-publish':
                     result = templates.publish(app.store, value)
+                elif self.path == '/api/template-manage':
+                    try:
+                        result=templates.manage(app.store,value)
+                    except ValueError as error:
+                        return self.send(400,{'error':str(error)})
+                elif self.path == '/api/template-delete':
+                    try:
+                        if not app.db.is_file():
+                            raise ValueError('无法核对邮件记录，暂不能删除。')
+                        with closing(sqlite3.connect(app.db,timeout=10)) as db, db:
+                            db.execute('BEGIN IMMEDIATE')
+                            result = templates.delete_version(app.store, value,db)
+                    except ValueError as error:
+                        return self.send(400, {'error':str(error)})
                 elif self.path == '/api/template-qa-send':
                     qa_settings = getattr(app,'template_qa_settings',None)
                     if not qa_settings:

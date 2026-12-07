@@ -111,6 +111,25 @@ class MerchantMailScheduleTests(unittest.TestCase):
         self.assertEqual(self.scheduler.records(1)[0]['state'],'blocked')
         self.smtp_factory.assert_not_called()
 
+    def test_mailing_address_placeholder_blocks_review_and_existing_schedule(self):
+        entry = self.merchant(1,21,'shop@example.invalid')
+        marker = 'REPLACE_WITH_VERIFIED_COMPANY_MAILING_ADDRESS'
+        for changes in ({'body':marker}, {'html':'<p>REPLACE_WITH_VERIFIED_<b>COMPANY_MAILING_ADDRESS</b></p>'}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError,'公司实际邮寄地址'):
+                self.scheduler.review(self.request(self.plan({**entry, **changes})))
+        key = self.plan(entry)
+        self.confirm(self.request(key))
+        with closing(self.mail.connect()) as db, db:
+            db.execute("UPDATE dashboard_mail_dispatch SET snapshot=json_set(snapshot,'$.body',?) WHERE plan_id=?",
+                       (marker,key))
+        self.clock.return_value = self.datetime
+        self.scheduler.tick()
+        with closing(self.mail.connect()) as db:
+            state, reason = db.execute('SELECT status,reason FROM dashboard_mail_dispatch WHERE plan_id=?',(key,)).fetchone()
+        self.assertEqual(state,'blocked')
+        self.assertIn('公司实际邮寄地址',reason)
+        self.smtp_factory.assert_not_called()
+
     def test_email_alone_suppression_and_conflicting_history_cannot_link(self):
         data, entry, item = self.verified_map_draft()
         with closing(self.mail.connect()) as db, db:

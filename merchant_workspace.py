@@ -1,7 +1,8 @@
 
 """Shared merchant-list and historical evidence projection for the local workbench."""
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import re
@@ -12,6 +13,99 @@ ARCHIVE_NAME = 'historical-archive.sqlite3'
 SOCIAL_DOMAINS = ('facebook.com', 'instagram.com', 'linkedin.com', 'tiktok.com',
                   'youtube.com', 'pinterest.com', 'x.com', 'twitter.com')
 EXCLUDED = ('outside_active_city', 'location_review', 'rejected', 'history_blocked')
+OBSERVATION = re.compile(r'observation:[0-9a-f]{64}')
+ARCHIVE_SNAPSHOT = ContextVar('merchant_archive_snapshot',default=None)
+
+
+def archive_id(value):
+    return isinstance(value, str) and OBSERVATION.fullmatch(value) is not None
+
+
+def archived_contact_block(raw):
+    return (any(raw.get(key) for key in ('unsubscribed_at','bounced_at','delivery_policy_review','contact_recovery_required'))
+            or raw.get('review_status')=='rejected'
+            or raw.get('status') in ('unsubscribed','bounced','review_rejected','delivery_issue')
+            or raw.get('validation_status') in ('rejected','history_blocked'))
+
+
+def archived_contacted(raw):
+    return bool(raw.get('sent_at') or raw.get('replied_at') or raw.get('status') in ('sent','replied'))
+
+
+def identity_key(row):
+    name, city, state, address = (business_key(row[field]) for field in
+                                 ('business_name', 'city', 'state', 'formatted_address'))
+    if all(v and v not in ('unknown', '未知', '名称未记录') for v in (name, city, state, address)) and re.search(r'\d', address):
+        return name, city, state, address
+    return None
+
+
+def identity_contacts(row):
+    phone = re.sub(r'\D', '', text(row.get('phone')))
+    phone = phone[-10:] if len(phone) == 10 or (len(phone) == 11 and phone.startswith('1')) else ''
+    try:
+        domain = (urlsplit(text(row.get('website'))).hostname or '').lower().removeprefix('www.')
+    except ValueError:
+        domain = ''
+    return phone, domain if domain not in SOCIAL_DOMAINS and not social_url(row.get('website')) else ''
+
+
+def corroborates(left, right):
+    evidence = [(a, b) for a, b in zip(identity_contacts(left), identity_contacts(right)) if a and b]
+    return bool(evidence) and all(a == b for a, b in evidence)
+
+
+def identity_groups(live, historical, explicit=()):
+    """Return archive versions grouped under an existing merchant or stable observation ID."""
+    buckets = defaultdict(list)
+    for row in (*live, *historical):
+        key = identity_key(row)
+        if key:
+            buckets[key].append(row)
+    owners = {row['id']: row['id'] for row in historical}
+    ambiguous = set()
+    for rows in buckets.values():
+        versions = [row for row in rows if archive_id(row['id'])]
+        current = [row for row in rows if type(row['id']) is int]
+        if not versions or len(rows) == 1:
+            continue
+        if (len(current) <= 1 and not any(row['record_conflict'] for row in versions) and
+                not (current and any(row['record_revision'] for row in versions)) and
+                all(corroborates(a, b) for i, a in enumerate(rows) for b in rows[i+1:])):
+            owner = current[0]['id'] if current else min(row['id'] for row in versions)
+            owners.update((row['id'], owner) for row in versions)
+        else:
+            ambiguous.update(row['id'] for row in versions)
+    records = {row['id']:row for row in historical}
+    linked = defaultdict(set)
+    for observation, discovery in explicit:
+        source, destination = records.get(observation), records.get(discovery)
+        if source and destination and observation != discovery:
+            linked[observation].add(discovery)
+    for observation, discovery_ids in linked.items():
+        source = records[observation]
+        targets = {owners[other] for other in discovery_ids}
+        if len(targets) != 1:
+            ambiguous.add(observation)
+            continue
+        target = records[min(discovery_ids)]
+        location = identity_key(target)
+        source_location = identity_key(source)
+        matching_names = all(business_key(source[key]) == business_key(target[key])
+                             for key in ('business_name','city','state'))
+        conflicting_contact = any(a and b and a != b for a,b in zip(identity_contacts(source),identity_contacts(target)))
+        if (location and matching_names and (not source_location or source_location == location)
+                and not conflicting_contact and not discovery_ids.intersection(ambiguous)
+                and not source['record_conflict'] and not target['record_conflict']
+                and not (type(next(iter(targets))) is int and source['record_revision'])
+                and observation not in ambiguous and owners[observation] in (observation, next(iter(targets)))):
+            owners[observation] = next(iter(targets))
+        else:
+            ambiguous.add(observation)
+    groups = defaultdict(list)
+    for row in historical:
+        groups[owners[row['id']]].append(row)
+    return owners, groups, ambiguous
 
 
 def text(value):
@@ -92,6 +186,126 @@ class MerchantWorkspace:
         db.execute('PRAGMA foreign_keys=ON')
         return db
 
+    def _versions(self, db):
+        return db.execute("""
+            SELECT m.*,s.payload supplement,s.revision FROM merchant_records m LEFT JOIN merchant_supplements s
+                ON s.record_id=m.record_id AND s.revision=(SELECT max(revision) FROM merchant_supplements WHERE record_id=m.record_id)
+            ORDER BY m.observed_at DESC,m.record_id
+        """).fetchall()
+
+    @staticmethod
+    def _archive_history_states(db):
+        fields = ('status','sent_at','replied_at','unsubscribed_at','bounced_at','delivery_policy_review',
+                  'contact_recovery_required','review_status','validation_status')
+        projection = ','.join(f"json_extract(payload,'$.raw_fields.{field}') AS [{field}]" for field in fields)
+        return {row['record_id']:dict(row) for row in db.execute(f'SELECT record_id,{projection} FROM records')}
+
+    @staticmethod
+    def _recontact(row, history):
+        return bool(row.get('email') and not row['identity_issue'] and
+                    any(archived_contacted(raw) for raw in history) and
+                    not any(archived_contact_block(raw) for raw in history))
+
+    def _groups(self, db, archive, versions):
+        live = [dict(row) for row in db.execute("""
+            SELECT r.id,r.business_name,r.formatted_address,r.phone,r.website,q.city,q.state
+            FROM lead_discovery_results r JOIN retail_city_queue q ON q.id=r.active_city_id
+        """)]
+        explicit = archive.execute("""
+            SELECT lead.record_id, result.record_id FROM explicit_links e
+            CROSS JOIN refs lead ON lead.source_id=e.source_id AND lead.locator=e.lead_locator
+            CROSS JOIN refs result ON result.source_id=e.source_id AND result.locator=e.result_locator
+        """)
+        # Original identity evidence is independent of later edits to contact fields.
+        originals = [self._historical({**row, 'supplement':None}) |
+                     {'record_conflict':row['conflict'], 'record_revision':row['revision']} for row in versions]
+        return identity_groups(live, originals, explicit)
+
+    @contextmanager
+    def archive_snapshot(self,live):
+        if not self.archive.is_file():
+            yield None
+            return
+        captured=ARCHIVE_SNAPSHOT.get()
+        if captured and captured[:2]==(self,live):
+            yield captured[2]
+            return
+        with closing(self._archive()) as archive:
+            archive.execute('BEGIN')
+            versions=self._versions(archive)
+            owners,groups,ambiguous=self._groups(live,archive,versions)
+            records={row['record_id']:row for row in versions}
+            by_email,by_location=defaultdict(set),defaultdict(set)
+            for key,version in records.items():
+                extra=json.loads(version['supplement']) if version['supplement'] else {}
+                for address in {version['email'].casefold(),text(extra.get('email')).casefold()}:
+                    by_email[address].add(key)
+                location=tuple(business_key(version[k]) for k in ('business_name','city','state'))
+                by_location[location].add(key)
+            snapshot=(archive,owners,groups,ambiguous,records,by_email,by_location)
+            token=ARCHIVE_SNAPSHOT.set((self,live,snapshot))
+            try:
+                yield snapshot
+            finally:
+                ARCHIVE_SNAPSHOT.reset(token)
+
+    def related_history(self, live, row, email):
+        with self.archive_snapshot(live) as snapshot:
+            if snapshot is None:
+                return [], []
+            archive,owners,groups,_,records,by_email,by_location=snapshot
+            matched = []
+            other = []
+            location_name = tuple(business_key(row[k]) for k in ('business_name', 'city', 'state'))
+            own={version['id'] for version in groups.get(row['id'],[])}
+            ids=own | by_email.get(email,set()) | by_location.get(location_name,set())
+            # Preserve the original version order for evaluation of competing evidence.
+            for key in sorted(sorted(ids),key=lambda key:records[key]['observed_at'] or '',reverse=True):
+                if owners[key] != row['id']:
+                    other.append(key)
+                    continue
+                payload = archive.execute('SELECT payload FROM records WHERE record_id=?',(key,)).fetchone()[0]
+                matched.append({**json.loads(payload)['raw_fields'],'archive_record_id':key})
+        return matched, other
+
+    def _archive_contact(self, owner, ids, records, ambiguous):
+        versions = [records[row['id']] for row in ids]
+        row = self._historical(records[owner])
+        email = {text(v['email']).casefold() for v in versions if text(v['email'])}
+        if owner not in ambiguous and not row['version'] and len(email) == 1:
+            row['email'] = next(iter(email))
+        row['identity_issue'] = (not identity_key(row) or owner in ambiguous or len(email) > 1
+                                 or any(v['conflict'] or (v['revision'] and v['record_id'] != owner) for v in versions))
+        if row['identity_issue']:
+            row['validation_status'] = 'location_review'
+        row['manual'] |= row['identity_issue']
+        row['source_count'] = len(versions)
+        return row
+
+    def archive_contact(self, live, archive, merchant):
+        captured=ARCHIVE_SNAPSHOT.get()
+        if captured and captured[:2]==(self,live):
+            _,owners,groups,ambiguous,records,*_=captured[2]
+        else:
+            versions=self._versions(archive)
+            owners,groups,ambiguous=self._groups(live,archive,versions)
+            records={r['record_id']:r for r in versions}
+        owner = owners.get(merchant)
+        if owner is None:
+            raise ValueError('没有找到商家资料')
+        if owner != merchant:
+            raise ValueError('商家身份关联已更新，请刷新列表后选择合并后的商家')
+        return self._archive_contact(owner, groups[owner], records, ambiguous)
+
+    def archive_subject(self, merchant):
+        if not self.archive.is_file():
+            raise ValueError('商家的原始身份资料无法读取。')
+        with closing(self.mail.connect()) as live, closing(self._archive()) as archive:
+            row = self.archive_contact(live,archive,merchant)
+        if row['identity_issue'] or not identity_contacts(row)[1]:
+            raise ValueError('请先确认商家身份和已保存的官网。')
+        return {key:row[key] for key in ('id','business_name','formatted_address','phone','city','state','website')}
+
     def list(self, items, runs):
         live_items = {i['merchant_id']: i for i in items}
         with closing(self.mail.connect()) as db:
@@ -101,6 +315,15 @@ class MerchantWorkspace:
             for row in rows:
                 if row['validation_status'] == 'location_review' and self.source_review(row['id'],db=db)['resolved']:
                     row.update(classify({**row, 'validation_status':'email_extraction_pending'}))
+            contacted = {r['id'] for r in db.execute("""
+                SELECT m.id FROM lead_discovery_results m JOIN leads l ON l.id=m.linked_lead_id
+                WHERE coalesce(l.bounced_at,'')='' AND coalesce(l.unsubscribed_at,'')=''
+                  AND NOT EXISTS (SELECT 1 FROM suppression_list s WHERE lower(s.email)=lower(l.email))
+                  AND EXISTS (SELECT 1 FROM send_log s WHERE s.lead_id=l.id AND s.status='sent')
+                  AND NOT EXISTS (SELECT 1 FROM bounce_log b WHERE b.lead_id=l.id OR lower(b.email)=lower(l.email))
+            """)}
+            for row in rows:
+                row['recontact_candidate'] = row['id'] in contacted and not row['identity_issue']
         cities = {}
         for run in runs:
             if run['status'] != 'finished' or not run.get('finished_at'):
@@ -114,12 +337,19 @@ class MerchantWorkspace:
             if run.get('coverage') and run['coverage'] not in city['coverage']:
                 city['coverage'].append(run['coverage'])
         if self.archive.is_file():
-            with closing(self._archive()) as db:
-                rows.extend(self._historical(row) for row in db.execute("""
-                    SELECT m.*,s.payload supplement,s.revision FROM merchant_records m LEFT JOIN merchant_supplements s
-                        ON s.record_id=m.record_id AND s.revision=(SELECT max(revision) FROM merchant_supplements WHERE record_id=m.record_id)
-                    ORDER BY m.observed_at DESC,m.record_id
-                """))
+            with closing(self._archive()) as db, closing(self.mail.connect()) as live:
+                versions = self._versions(db)
+                records = {r['record_id']: r for r in versions}
+                _, groups, ambiguous = self._groups(live, db, versions)
+                states = self._archive_history_states(db)
+                for owner, group in groups.items():
+                    if archive_id(owner):
+                        row = self._archive_contact(owner,group,records,ambiguous)
+                        rows.append(classify({**row,'enrichment':live_items.get(owner)}))
+                for row in rows:
+                    archive_states = [states[version['id']] for version in groups.get(row['id'],[])]
+                    row['recontact_candidate'] = self._recontact(row,archive_states) or (
+                        row.get('recontact_candidate',False) and not any(map(archived_contact_block,archive_states)))
                 for row in db.execute("""
                     SELECT city,state,count(*) receipts,max(completed_at) finished_at
                     FROM archived_city_receipts GROUP BY city,state
@@ -137,7 +367,8 @@ class MerchantWorkspace:
             summaries[key][1] += int(row['manual'])
         for key, city in cities.items():
             city['count'], city['manual_count'] = summaries[key]
-        return {'rows': rows, 'cities': sorted(cities.values(), key=lambda row: (row['state'],row['city'])),
+        return {'rows': rows, 'identity_review_count':sum(row['identity_issue'] for row in rows),
+                'cities': sorted(cities.values(), key=lambda row: (row['state'],row['city'])),
                 'skipped': [{'city':r['city'],'state':r['state']} for r in runs if r['status']=='skipped']}
 
     @staticmethod
@@ -154,19 +385,23 @@ class MerchantWorkspace:
     def history_detail(self, record_id):
         if not self.archive.is_file():
             raise ValueError('没有找到商家资料')
-        with closing(self._archive()) as db:
-            rows = db.execute("""
-                SELECT m.*,s.payload supplement,s.revision FROM merchant_records m LEFT JOIN merchant_supplements s
-                    ON s.record_id=m.record_id AND s.revision=(SELECT max(revision) FROM merchant_supplements WHERE record_id=m.record_id)
-                WHERE m.record_id=? OR m.live_id=?
-            """, (str(record_id), record_id if type(record_id) is int else -1)).fetchall()
-            if type(record_id) is str and not rows:
+        with closing(self._archive()) as db, closing(self.mail.connect()) as live:
+            versions = self._versions(db)
+            owners, groups, ambiguous = self._groups(live, db, versions)
+            owner = owners.get(record_id, record_id)
+            group = groups.get(owner, [])
+            if type(record_id) is str and not group:
                 raise ValueError('没有找到商家资料')
-            if type(record_id) is str:
-                result = self._historical(rows[0])
+            if archive_id(owner):
+                records = {r['record_id']: r for r in versions}
+                result = self._archive_contact(owner, group, records, ambiguous)
             else:
-                result = self.mail.get(record_id)
-            result['history'] = [self._evidence(db, row['record_id']) for row in rows]
+                result = self.mail.get(owner)
+            result['history'] = [self._evidence(db, row['id']) for row in group]
+            if group:
+                raw_history = [json.loads(db.execute('SELECT payload FROM records WHERE record_id=?',
+                               (row['id'],)).fetchone()[0])['raw_fields'] for row in group]
+                result['recontact_candidate'] = self._recontact(classify(result),raw_history)
         return result
 
     def source_review(self, merchant_id, *, db=None):
@@ -255,10 +490,9 @@ class MerchantWorkspace:
                 not isinstance(record_id,str) or not re.fullmatch(r'observation:[0-9a-f]{64}',record_id)):
             raise ValueError('商家资料格式无效')
         fields = checked_fields(value, keys)
-        with closing(self._archive(write=True)) as db, db:
+        with closing(self.mail.connect()) as live, closing(self._archive(write=True)) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            if not db.execute('SELECT 1 FROM merchant_records WHERE record_id=?',(record_id,)).fetchone():
-                raise ValueError('没有找到商家资料')
+            self.archive_contact(live,db,record_id)
             prior = db.execute('SELECT coalesce(max(revision),0) FROM merchant_supplements WHERE record_id=?',(record_id,)).fetchone()[0]
             if prior != revision:
                 raise ValueError('资料已更新，请重新打开后再保存')
@@ -309,7 +543,8 @@ def with_public_contact(row):
     """Project verified fields already saved with the task onto untouched contact fields."""
     item = row.get('enrichment') or {}
     result = item.get('result') or {}
-    if (not isinstance(row.get('id'),int) or row.get('version') != 0
+    if (not (type(row.get('id')) is int or archive_id(row.get('id'))) or
+            (type(row.get('id')) is int and row.get('version') != 0)
             or row.get('validation_status') in EXCLUDED or item.get('state') not in ('complete','no_public_email')
             or result.get('retained_verified_result') or result.get('confidence') != 'matched_public_business'
             or any(result.get(k,'') != (row.get(f) or '') for k,f in (
@@ -336,8 +571,11 @@ def with_public_contact(row):
               and re.fullmatch(r'[0-9a-f]{64}',text(e.get('content_sha256'))) and host(e.get('url')) == domain}
     if 'website' not in proven:
         return row
-    projected = {**row,'website':row.get('website') or website,'public_website_saved':True}
-    if (not row.get('email') and item['state']=='complete' and 'email' in proven
+    projected = {**row,'website':row.get('website') or website,'public_website_saved':True,
+                 'verified_website':website}
+    saved = row.get('email')
+    if ((not saved and row.get('version')==0 or saved and
+         text(saved).casefold()==text(email).casefold()) and item['state']=='complete' and 'email' in proven
             and re.fullmatch(r'[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+',text(email))):
         projected.update(email=email, public_email_saved=True)
     return projected

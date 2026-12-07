@@ -5,9 +5,12 @@ async function loadUnassignedGroups() {
   $('unassigned-note').textContent = '正在读取来源记录…';
   try {
     const result = await api('/api/unassigned-history-groups');
+    unassignedRequest++;
+    unassignedSelected = null;
+    $('unassigned-detail').hidden = true;
     unassignedGroups = result.groups;
     const reason = {missing_location: '来源缺少城市或州', unmatched: '目录没有相同名称', ambiguous: '同州存在同名地点'};
-    $('unassigned-note').textContent = `${result.total} 条资料的城市归属待核对。下面保留原始城市和州的写法，不代表搜索次数。读取时间：${fmt(result.observed_at)}`;
+    $('unassigned-note').textContent = `${result.total} 条${result.archived?'历史资料版本':'资料'}的城市归属待核对。下面保留原始城市和州的写法，不代表搜索次数。读取时间：${fmt(result.observed_at)}`;
     $('unassigned-groups').innerHTML = result.groups.map((g, i) => `<tr><td>${esc(g.city || '未记录')}</td><td>${esc(g.state || '未记录')}</td><td>${esc(reason[g.reason] || '待核对')}</td><td>${val(g.count)}</td><td><button class="text-button" data-unassigned-group="${i}">查看来源资料 →</button></td></tr>`).join('') || '<tr><td colspan="5">暂无未归属的历史商家资料。</td></tr>';
   } catch (e) {
     unassignedGroups = [];

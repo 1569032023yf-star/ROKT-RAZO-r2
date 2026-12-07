@@ -6,9 +6,10 @@ import socket
 import sqlite3
 import shutil
 import webbrowser
+from contextlib import closing
 from pathlib import Path
 from threading import Thread
-from development.local_dashboard_v3_candidate.server import Dashboard, handler, ASSETS
+from development.local_dashboard_v3_candidate.server import Dashboard, handler, ASSETS, US_STATES
 from inventory_tasks import InventoryTasks
 from mail_preview import MailPreview
 from city_recommendations import CityRecommendations
@@ -16,11 +17,13 @@ from merchant_enrichment import MerchantEnrichment
 import merchant_correspondence
 import merchant_mail_plans
 from merchant_mail_schedule import Schedule
-from development.local_dashboard_v3_candidate import template_qa
-from merchant_workspace import ARCHIVE_NAME, MerchantWorkspace, classify
+from merchant_outreach import Outreach
+from merchant_pool_review import dashboard_progress
+from development.local_dashboard_v3_candidate import history, places, template_qa
+from merchant_workspace import ARCHIVE_NAME, MerchantWorkspace, archive_id, classify
 from maps_workflow import MapsWorkflow, STARTUP_PAUSE, UPDATE_VERSION
 from uuid import UUID
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def offline(*args):
@@ -38,8 +41,22 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
     maps = maps or MapsWorkflow(tasks,enrichment)
     recommendations = CityRecommendations(tasks.path.parent.parent / "recommendations",tasks,maps=maps)
     merchants = MerchantWorkspace(mail, tasks.path.parent.parent / ARCHIVE_NAME)
+    enrichment.archive_subject = merchants.archive_subject
     scheduler = Schedule(mail,mail_settings,enrichment=enrichment,workspace=merchants)
     dashboard.mail_scheduler = scheduler
+    def merchant_rows():
+        rows=merchants.list(enrichment.snapshot()['items'],[])['rows']
+        candidates=[r for r in rows if archive_id(r['id']) and r['email'] and not r['identity_issue']]
+        if candidates:
+            with closing(merchants._archive()) as archive:
+                for row in candidates:
+                    kind=archive.execute("""SELECT coalesce(json_extract(payload,'$.raw_fields.store_type'),
+                        json_extract(payload,'$.raw_fields.primary_type'),'') FROM records WHERE record_id=?""",
+                        (row['id'],)).fetchone()
+                    row['primary_type']=kind[0] if kind else ''
+        return rows
+    outreach = Outreach(scheduler,merchant_rows) if tasks.live else None
+    scheduler.outreach = outreach
     def queue_snapshot():
         old=tasks.snapshot(summary_only=True)
         for run in old['runs']:
@@ -63,7 +80,7 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
             counts={state:sum(city['status']==state for city in cities) for state in ('finished','skipped','running','queued')}
             counts['blocked']=sum(city['status'] in ('failed','interrupted') for city in cities)
             batch={'id':batch_id,'cities':cities,'counts':counts,'closed':counts['finished']+counts['skipped']==len(cities)}
-        return {**old,'runs':runs,'mode':'local_multi_source','maps_queue_paused':maps.pause_file.exists(),
+        return {**old,'runs':runs,'mode':'local_multi_source','maps_queue_paused':maps.pause_file.exists(),'maps_pause_reason':maps.pause_reason(),
                 'maps_queue_head':head,'maps_batch':batch,'maps_update_version':UPDATE_VERSION}
     def maps_run_id(value):
         if not isinstance(value,str) or str(UUID(value))!=value:
@@ -80,16 +97,17 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
             detail['correspondence'] = scheduler.correspondence(key,detail['correspondence'])
             return detail
         detail = merchants.history_detail(key) if merchants.archive.is_file() or isinstance(key,str) else mail.get(key)
+        key = detail['id']
+        detail = enrich_contacts([detail])[0]
+        detail['lookup_attempts'] = enrichment.attempts_for(key)
         if type(key) is int:
-            detail = enrich_contacts([detail])[0]
-            detail['lookup_attempts'] = enrichment.attempts_for(key)
             relationship = merchants.source_review(key)
             detail['source_review'] = relationship['pairs']
             detail['source_review_resolved'] = relationship['resolved']
             if relationship['resolved'] and detail['validation_status']=='location_review':
                 detail['validation_status']='email_extraction_pending'
-            detail = classify(detail)
-            detail['correspondence'] = scheduler.correspondence(key,merchant_correspondence.read(mail,key))
+        detail = classify(detail)
+        detail['correspondence'] = scheduler.correspondence(key,merchant_correspondence.read(mail,key))
         return detail
     def check_retry_destination(contact):
         last = next(iter(contact.get('lookup_attempts',[])),{})
@@ -108,17 +126,93 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
     class Preview(handler(dashboard)):
         def do_GET(self):
             path = self.path.split("?",1)[0]
+            if tasks.live and merchants.archive.is_file() and path in (
+                    '/api/places','/api/historical-leads','/api/history-batches','/api/history-batch',
+                    '/api/unassigned-history-groups','/api/raw-historical-leads'):
+                if not self.trusted():
+                    return self.send(403,{'error':'需要本机会话'})
+                query=parse_qs(urlsplit(self.path).query)
+                def one(key,default=''):
+                    return query.get(key,[default])[0]
+                try:
+                    with closing(merchants._archive()) as archive:
+                        if path=='/api/places':
+                            code=one('state')
+                            if code not in US_STATES:
+                                raise ValueError('州编号无效')
+                            items=[r for r in history.archived_location_counts(archive) if r['city']]
+                            catalog=dashboard.catalog()
+                            real=catalog.get('data') or {}
+                            recorded={(str(r['state']).strip().upper(),places.key(str(r['city']))) for r in items}
+                            items.extend(r for r in real.get('lead_cities',[]) if
+                                         (r['state'].strip().upper(),places.key(r['city'])) not in recorded)
+                            cities=places.for_state(code,real.get('cities',[]),items)
+                            return self.send(200,{'places':cities,'history_available':not bool(catalog.get('error')),
+                                'archive_available':True,'history_observed_at':real.get('observed_at'),'source':places.SOURCE})
+                        if path=='/api/historical-leads':
+                            result=history.archived_city(archive,one('place'),int(one('page','1')),one('search'),one('reason'))
+                            if result['location_count']:
+                                return self.send(200,result)
+                            return super().do_GET()
+                        if path=='/api/unassigned-history-groups':
+                            return self.send(200,history.archived_unassigned(archive))
+                        if path=='/api/raw-historical-leads':
+                            if any(one(key) not in ('0','1') for key in ('city_null','state_null')):
+                                raise ValueError('地点筛选无效')
+                            city=None if one('city_null')=='1' else one('city')
+                            state=None if one('state_null')=='1' else one('state')
+                            return self.send(200,history.archived_raw_group(archive,city,state,int(one('page','1'))))
+                        sources,files=history.archived_batch_sources(archive,tasks.path.parent.parent/'output')
+                        if path=='/api/history-batches':
+                            return self.send(200,{'files':files})
+                        filename=one('file')
+                        if filename in sources:
+                            return self.send(200,history.archived_batch(
+                                archive,sources[filename],filename,int(one('page','1')),one('city'),one('state')))
+                        if filename not in files:
+                            raise ValueError('没有这份可读取的历史快照。')
+                except ValueError as error:
+                    return self.send(400,{'error':str(error)})
+                except (OSError,sqlite3.Error):
+                    return self.send(503,{'error':'历史档案暂时无法读取。'})
+                return super().do_GET()
             if path=='/api/mail-schedule':
                 if not self.trusted():
                     return self.send(403,{'error':'需要本机会话'})
                 return self.send(200,scheduler.status())
+            if path=='/api/mail-outreach' and outreach:
+                if not self.trusted():
+                    return self.send(403,{'error':'需要本机会话'})
+                try:
+                    return self.send(200,{'activities':outreach.list()})
+                except sqlite3.Error:
+                    return self.send(503,{'error':'发信活动暂时无法读取。'})
+            if path == '/api/contact-review-progress':
+                if not self.trusted():
+                    return self.send(403, {'error':'需要本机会话'})
+                try:
+                    data_root = tasks.path.parent.parent
+                    progress = dashboard_progress(data_root, data_root.parent / 'backup')
+                    return self.send(200,{'progress':progress})
+                except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+                    return self.send(503,{'error':'资料补全进度暂时无法读取'})
             if path == '/api/merchant-workspace' or path.startswith('/api/merchant-record/'):
                 if not self.trusted():
                     return self.send(403, {'error':'需要本机会话'})
                 try:
                     if path == '/api/merchant-workspace':
                         data = merchants.list(enrichment.snapshot()['items'], queue_snapshot()['runs'])
-                        return self.send(200, {**data, 'workspace_version':'20261202-r2-v4-archive-1'})
+                        progress = tasks.path.parent.parent / 'merchant-pool-review-progress.json'
+                        try:
+                            review = json.loads(progress.read_text(encoding='utf-8'))
+                            results = review.pop('results',{})
+                            for row in data['rows']:
+                                if str(row['id']) in results:
+                                    row['contact_review'] = results[str(row['id'])]
+                            data['contact_review'] = review
+                        except (OSError, ValueError):
+                            pass
+                        return self.send(200, {**data, 'workspace_version':'r2-v4-unified-merchants-1'})
                     key = unquote(path.rsplit('/',1)[-1])
                     key = int(key) if key.isascii() and key.isdigit() and len(key) < 19 else key
                     return self.send(200, merchant_detail(key))
@@ -183,7 +277,7 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
             self.send(200, tasks.snapshot())
 
         def do_POST(self):
-            if self.path not in ("/api/demo-tasks", "/api/queue", "/api/mail-plans", "/api/mail-plan-send", "/api/mail-schedule", "/api/contact", "/api/queue-retry", "/api/maps-queue-control", "/api/maps-skip-conflict", "/api/maps-recover-saved", "/api/city-recommendations", "/api/enrichment", "/api/enrichment-retry", "/api/merchant-mail-refresh"):
+            if self.path not in ("/api/demo-tasks", "/api/queue", "/api/mail-plans", "/api/mail-plan-check", "/api/mail-plan-send", "/api/mail-schedule", "/api/mail-outreach", "/api/contact", "/api/queue-retry", "/api/maps-queue-control", "/api/maps-skip-conflict", "/api/maps-recover-saved", "/api/city-recommendations", "/api/enrichment", "/api/enrichment-retry", "/api/merchant-mail-refresh"):
                 return super().do_POST()
             if not self.trusted(write=True):
                 return self.send(403, {"error": "需要本机会话"})
@@ -194,11 +288,30 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body,dict):
                     raise ValueError("请求格式无效")
+                if self.path == '/api/mail-outreach' and outreach:
+                    action=body.get('action')
+                    if action=='selection':
+                        return self.send(200,outreach.selection(body))
+                    if action=='review':
+                        return self.send(200,outreach.review(body.get('rules')))
+                    key=body.get('id')
+                    if not isinstance(key,str) or str(UUID(key))!=key:
+                        raise ValueError('发信活动编号无效。')
+                    if action=='confirm':
+                        return self.send(200,outreach.confirm(key))
+                    if action in ('pause','resume','cancel'):
+                        return self.send(200,outreach.control(key,action))
+                    if action=='followup' and isinstance(body.get('merchant'),str) and type(body.get('count')) is int:
+                        return self.send(200,outreach.followup(key,body['merchant'],body['count']))
+                    raise ValueError('无法识别发信活动操作。')
                 if self.path == '/api/enrichment':
                     ids=body.get('merchants')
-                    if set(body)!={'merchants'} or not isinstance(ids,list) or not ids or len(ids)>100 or any(type(i) is not int or i<=0 for i in ids):
+                    if set(body)!={'merchants'} or not isinstance(ids,list) or not ids or len(ids)>100 or any(
+                            not (type(i) is int and i>0 or archive_id(i)) for i in ids):
                         raise ValueError('请选择 1–100 条有效商家记录')
                     contacts=[merchant_detail(i) for i in dict.fromkeys(ids)]
+                    if any(c['id']!=i for i,c in zip(dict.fromkeys(ids),contacts)):
+                        raise ValueError('商家关联已更新，请刷新后重新选择')
                     if any(c['validation_status'] in ('rejected','outside_active_city','location_review','history_blocked') for c in contacts):
                         raise ValueError('所选记录中含已排除商家，请重新选择')
                     for contact in contacts:
@@ -207,9 +320,14 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                     job=enrichment.submit(ids,website_hints=hints)
                     return self.send(200, enrichment.snapshot(job))
                 if self.path == '/api/enrichment-retry':
-                    if set(body)!={'job_id','merchant_id'} or not isinstance(body['job_id'],str) or type(body['merchant_id']) is not int:
+                    if set(body)!={'job_id','merchant_id'} or not isinstance(body['job_id'],str) or not (
+                            type(body['merchant_id']) is int or archive_id(body['merchant_id'])):
                         raise ValueError('补充任务编号无效')
                     contact = merchant_detail(body['merchant_id'])
+                    if contact['id']!=body['merchant_id']:
+                        raise ValueError('商家关联已更新，请刷新后重新选择')
+                    if archive_id(contact['id']):
+                        merchants.archive_subject(contact['id'])
                     if contact['validation_status'] in ('rejected','outside_active_city','location_review','history_blocked'):
                         raise ValueError('这条商家资料要先核对身份或来源')
                     check_retry_destination(contact)
@@ -239,7 +357,8 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                     return self.send(200,{'receipt':maps.run_receipts(run_id)})
                 if self.path == "/api/contact":
                     if isinstance(body.get('id'),str):
-                        return self.send(200, merchants.save(body))
+                        saved = merchants.save(body)
+                        return self.send(200, merchant_detail(saved['id']))
                     saved = mail.save(body)
                     return self.send(200, merchant_detail(saved['id']))
                 if self.path == "/api/merchant-mail-refresh":
@@ -250,9 +369,10 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                         ids={row['message_id'] for row in scheduler.records(body['id'])}
                         result=merchant_mail_plans.refresh_internal(mail,mail_settings(),exclude=ids)
                         return self.send(200,scheduler.correspondence(body['id'],result))
-                    if type(body['id']) is not int or body['id']<=0:
+                    if not archive_id(body['id']) and (type(body['id']) is not int or body['id']<=0):
                         raise ValueError('请选择有效的本机商家记录')
-                    mail.get(body['id'])
+                    detail = merchant_detail(body['id'])
+                    body['id'] = detail['id']
                     scheduler.refresh(body['id'],mail_settings())
                     ids={row['message_id'] for row in scheduler.records(body['id'])}
                     legacy=[row for row in merchant_correspondence._outbound(mail,body['id']) if row['message_id'] not in ids]
@@ -269,6 +389,8 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                     approval=body.pop('approval',None)
                     if set(body)!={'id','revision','mode','when','local_zone','zones','fold'}:
                         raise ValueError('发送计划字段不完整。')
+                    if action=='diagnose' and isinstance(body['zones'],dict):
+                        return self.send(200,scheduler.diagnose(body))
                     if action=='review':
                         return self.send(200,scheduler.review(body))
                     if action=='confirm':
@@ -279,15 +401,20 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                         raise ValueError('需要本机计划编号及发送确认。')
                     return self.send(200,merchant_mail_plans.dispatch_internal(
                         mail,template_qa.settings_from(dashboard.template_qa_settings),maps_run_id(body['id']),body['confirmed']))
-                if self.path == "/api/mail-plans":
-                    if body.get('internal_test') is True:
+                if self.path in ("/api/mail-plans", "/api/mail-plan-check"):
+                    diagnose=self.path == "/api/mail-plan-check"
+                    if not diagnose and body.get('internal_test') is True:
                         version=body.get('template_version')
                         if set(body)-{'internal_test','template_version'} or (version is not None and
                                 (type(version) is not int or version<=0)):
                             raise ValueError('请选择已保存的内部测试模板版本。')
                         return self.send(200,merchant_mail_plans.prepare_internal(mail,version))
                     items = {item['merchant_id']:item for item in enrichment.snapshot()['items']}
-                    return self.send(200,mail.create(body,enrichment=items))
+                    selected = body.get('merchants')
+                    validate = scheduler.prepare if (body.get('eligible_only') is True or
+                        isinstance(selected,list) and any(map(archive_id,selected))) else None
+                    return self.send(200,mail.create(body,enrichment=items,workspace=merchants,validate=validate,
+                                                     diagnose=diagnose))
                 field = "place_ids" if self.path == "/api/queue" else "place_id"
                 if not isinstance(body, dict) or set(body) not in ({"request_id", field},{"request_id",field,"source"},{"request_id",field,"source","limit_per_query"}):
                     raise ValueError("请求字段无效")
@@ -361,6 +488,7 @@ if __name__ == "__main__":
             mail_worker=Thread(target=dashboard.mail_scheduler.work,args=(tasks.stop,),daemon=True)
             mail_worker.start()
             Thread(target=dashboard.mail_scheduler.watch_mailbox,args=(tasks.stop,),daemon=True).start()
+            Thread(target=dashboard.mail_scheduler.outreach.work,args=(tasks.stop,),daemon=True).start()
         url=f'http://127.0.0.1:{port}/#collection'
         print(f'ROKT & RAZO 商家开发工作台\n地址：{url}\n数据目录：{root}',flush=True)
         if args.open_browser:webbrowser.open(url)

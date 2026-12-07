@@ -26,4 +26,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\configure_mail
 2. 从独立、受访问控制的备份恢复完整 `app-data`。备份应包括商家主库 `seattle-licenses/inventory-live.sqlite3`、`historical-archive.sqlite3`、`merchant-enrichment.sqlite3`、`live-dashboard/`、`maps/` 和其它随业务产生的子目录。运行时备份 SQLite 请使用 SQLite Backup API，并验证 `PRAGMA integrity_check`。也可在计划的停机窗口备份完整数据目录。
 3. 在恢复机按上述方法重新配置本机邮箱凭据。先保留邮件发送暂停及内部测试模式，再用 `-PauseMapQueue` 启动。在恢复副本上核对商家、历史档案、既有邮件回执及地图状态，再接替原实例。邮件结果未知的项目先核对发件箱回执。
 
-业务备份独立保管。仓库包含运行代码、依赖锁文件和公开地理参考数据。版本状态见 [RELEASE_STATUS.md](RELEASE_STATUS.md)。
+业务备份独立保管。仓库包含运行代码、依赖锁文件和公开地理参考数据。页面、接口及本次运行核对见 [r2 页面与操作流程审查指引](UI_REVIEW_GUIDE.md)。早期基线的验收记录见 [RELEASE_STATUS.md](RELEASE_STATUS.md)。

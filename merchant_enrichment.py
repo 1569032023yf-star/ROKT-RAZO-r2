@@ -16,6 +16,7 @@ import sqlite3
 import time
 import uuid
 from browser_runtime import resolve_browser_runtime, run_browser_script
+from merchant_workspace import archive_id
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "preview-data" / "merchant-enrichment.sqlite3"
@@ -38,7 +39,7 @@ const safe=async u=>{try{const x=new URL(u);if(!['http:','https:'].includes(x.pr
 function decoded(u){try{const x=new URL(u);if(x.hostname.endsWith('bing.com')&&x.pathname==='/ck/a'){const v=x.searchParams.get('u')||'';if(v.startsWith('a1'))return Buffer.from(v.slice(2),'base64').toString();}if(x.hostname.endsWith('google.com')&&x.pathname==='/url')return x.searchParams.get('q')||x.searchParams.get('url')||u;return u;}catch{return u}}
 // BEGIN_PUBLIC_CANDIDATE_HELPERS — pure functions, also exercised offline.
 function businessSearchName(value){return String(value||'').replace(/["“”]/g,' ').replace(/(?:[,\s]+(?:L\.?L\.?C\.?|INC\.?|INCORPORATED|CORP\.?|CORPORATION|LTD\.?|LIMITED))+\s*$/ig,'').replace(/\s+/g,' ').trim()}
-function businessSearchQuery(subject){const name=businessSearchName(subject.business_name);return ['"'+name+'"',subject.city,subject.state,'official website'].filter(Boolean).join(' ')}
+function businessSearchQuery(subject){const name=businessSearchName(subject.business_name);return ['"'+name+'"',subject.city,subject.state,subject._public_only?subject.formatted_address:'','official website'].filter(Boolean).join(' ')}
 function candidateTokens(value){const ignored=new Set(['the','and','of','at','for','llc','inc','incorporated','corp','corporation','ltd','limited','company','official','website']);return [...new Set(String(value||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().match(/[a-z0-9]+/g)||[])].filter(x=>x.length>2&&!ignored.has(x))}
 function candidateRejectReason(url){try{const u=new URL(url),h=hostname(url);if(!['https:','http:'].includes(u.protocol)||u.username||u.password||(u.port&&!['80','443'].includes(u.port)))return 'invalid_public_url';if(!external(url))return 'social_or_search_directory';
  const directories=['wikipedia.org','wikidata.org','britannica.com','amazon.com','amazon.co.uk','ebay.com','etsy.com','aliexpress.com','alibaba.com','temu.com','wish.com','bbb.org','chamberofcommerce.com','opencorporates.com','dnb.com','manta.com','zoominfo.com','rocketreach.co','signalhire.com','indeed.com','glassdoor.com'];
@@ -72,7 +73,8 @@ async function main(){let browser;try{
  const text=(await p.locator('body').innerText()).slice(0,80000),title=await p.title();const access=/captcha|verify (you are|that you)|unusual traffic|access denied|just a moment|checking your browser|before you continue to google|异常流量|验证您|人机验证|安全验证/i.test(title+' '+text.slice(0,1800))||/\/sorry\//.test(p.url());
  if(navigationWarning&&!access&&!isRecoverableBody(text,title))return finish({url:p.url()||url,title,text,error:navigationWarning,status:0,http_status_confirmed:false,navigation_warning:navigationWarning});
  const searchResults=captureType==='search'?await p.locator('#search a:has(h3), #b_results li.b_algo h2 a').evaluateAll(xs=>xs.slice(0,15).map(a=>{const heading=a.querySelector('h3,h2')||a.closest('h2');const container=a.closest('li.b_algo')||a.closest('.MjjYud')||a.closest('.g')||a.parentElement?.parentElement?.parentElement;const summary=container?.querySelector('.b_caption p,.VwiC3b,.IsZvec,[data-sncf]');return {url:a.href,title:(heading?.innerText||a.innerText||'').trim().slice(0,300),snippet:(summary?.innerText||container?.innerText||'').trim().slice(0,1000)}})):[];
- return finish({url:p.url(),title,text,status:response?.status()||0,http_status_confirmed:!!response,...(navigationWarning?{navigation_warning:navigationWarning}:{}),blocked:access,links:await p.locator('a[href]').evaluateAll(xs=>xs.slice(0,1000).map(a=>({url:a.href,text:(a.innerText||'').slice(0,100)}))),email_links:await p.locator('a[href^="mailto:"]').evaluateAll(xs=>xs.filter(a=>a.getClientRects().length&&getComputedStyle(a).visibility!=='hidden').map(a=>({href:a.getAttribute('href'),text:(a.innerText||a.getAttribute('aria-label')||'').slice(0,160),visible:true}))),search_links:searchResults.map(row=>row.url),search_results:searchResults});
+ const contactFormPresent=!!input.subject?._public_only&&captureType!=='search'&&await p.locator('form:visible').evaluateAll(forms=>forms.some(f=>f.querySelector('input[type="email"]')&&f.querySelector('textarea')));
+ return finish({url:p.url(),title,text,status:response?.status()||0,http_status_confirmed:!!response,...(navigationWarning?{navigation_warning:navigationWarning}:{}),blocked:access,contact_form_present:contactFormPresent,links:await p.locator('a[href]').evaluateAll(xs=>xs.slice(0,1000).map(a=>({url:a.href,text:(a.innerText||'').slice(0,100)}))),email_links:await p.locator('a[href^="mailto:"]').evaluateAll(xs=>xs.filter(a=>a.getClientRects().length&&getComputedStyle(a).visibility!=='hidden').map(a=>({href:a.getAttribute('href'),text:(a.innerText||a.getAttribute('aria-label')||'').slice(0,160),visible:true}))),search_links:searchResults.map(row=>row.url),search_results:searchResults});
  }catch(e){let text='';try{text=(await p.locator('body').innerText({timeout:1000})).slice(0,3000)}catch{};const blocked=/异常流量|unusual traffic|captcha|verify you|access denied|人机验证/i.test(text);return finish({url:p.url()||url,error:blocked?'':String(e).slice(0,700),blocked,text,status:0,http_status_confirmed:false,...(navigationWarning?{navigation_warning:navigationWarning}:{})});}finally{await p.close().catch(()=>{})}};
  let candidates=input.hints||[], search=null, searches=[];
  if(!candidates.length){const q=businessSearchQuery(input.subject);
@@ -87,7 +89,7 @@ async function main(){let browser;try{
  const pages=[];
  for(const candidate of candidates.slice(0,3)){const p=await capture(candidate);pages.push(p);if(p.error||p.blocked)continue;
  const host=hostname(p.url);const contactRank=u=>/contact/i.test(u)?0:/customer.?service|support/i.test(u)?1:/faq|frequently.asked/i.test(u)?2:/location|visit|stores/i.test(u)?3:4;const contacts=[...new Set(p.links.filter(a=>/contact|about|locations|visit|our stores|faq|frequently.asked|customer.?service|support/i.test(a.text+' '+a.url)).map(a=>a.url).filter(u=>{try{return hostname(u)===host&&!/privacy|terms|policy|cart|checkout|login|signin|oauth|account/i.test(u)}catch{return false}}))].sort((a,b)=>contactRank(a)-contactRank(b)).slice(0,4);
- for(const u of contacts)if(!pages.some(x=>x.url===u))pages.push(await capture(u));
+ for(const u of contacts)if(!pages.some(x=>x.url===u)){if(input.subject?._public_only)await new Promise(r=>setTimeout(r,1000));pages.push(await capture(u));}
  }
  console.log(JSON.stringify({search,searches,pages,candidates}));
  }catch(e){console.log(JSON.stringify({error:String(e).slice(0,700)}));}finally{if(browser)await browser.close()}}
@@ -144,22 +146,32 @@ def assess(subject, observation):
         host=(urlsplit(page['url']).hostname or '').lower()
         domain_name=re.sub(r'[^a-z0-9]','',host.split('.')[-2] if '.' in host else host)
         domain_match=sum(t in domain_name for t in names)/max(1,len(names))>=0.75
-        if overlap>=0.75 and (location or phone) and (domain_match or (phone and street)) and (len(names)>1 or phone or street):
+        if subject.get('_public_only'):
+            def normalized(value):
+                return ' '.join(re.findall(r'[a-z0-9]+', value.casefold()))
+            street_line = normalized((subject.get('formatted_address') or '').split(',')[0])
+            exact_street = bool(re.match(r'\d+ .*',street_line) and
+                                ' '+street_line+' ' in ' '+normalized(text)+' ')
+            exact_name = ' '+normalized(subject.get('business_name') or '')+' ' in ' '+normalized(text+' '+page.get('title',''))+' '
+            matched = exact_name and location and (phone or exact_street)
+        else:
+            matched = overlap>=0.75 and (location or phone) and (domain_match or (phone and street)) and (len(names)>1 or phone or street)
+        if matched:
             verified.append(page)
     if not verified:
         lookup=observation.get('map_lookup') or {}
         if not pages and lookup.get('state') in ('network_error','access_blocked','dependency_unavailable','identity_review'):
             return dict(base,state=lookup['state'],error=lookup.get('error') or '地图与官网定位尚未确认，查询记录已保存')
-        if pages and all(p.get("error") for p in pages):
+        if pages and all(p.get("error") or p.get('status',0)>=400 and p.get('status') not in (401,403,429) for p in pages):
             return dict(base,state="network_error",error="候选官网读取失败",page_errors=[{"url":p["url"],"error":p.get("error")} for p in pages])
-        if any(p.get("blocked") for p in pages):
+        if any(p.get("blocked") or p.get('status') in (401,403,429) for p in pages):
             return dict(base,state="access_blocked",error="候选官网要求验证")
         return dict(base,state="identity_review" if pages else "not_found",error="官网名称与城市/电话证据不足" if pages else "公开检索未发现候选官网")
     from urllib.parse import urlsplit
     domains = {urlsplit(p["url"]).hostname.removeprefix("www.") for p in verified}
     if len(domains)>1:
         return dict(base,state="identity_review",error="多个域名均匹配，需人工确认",candidate_urls=[p["url"] for p in verified])
-    primary = verified[0]
+    primary = next((p for p in verified if p['url'].startswith('https://')), verified[0])
     base['confidence']='matched_public_business'
     base["website"] = f'{urlsplit(primary["url"]).scheme}://{urlsplit(primary["url"]).netloc}/'
     identity=_evidence("website",subject["business_name"],primary,"官网可见名称与城市或既有电话一致")
@@ -172,12 +184,36 @@ def assess(subject, observation):
     base['matched_city']=subject.get('city','')
     base['source_address']=subject.get('formatted_address','')
     base['source_phone']=subject.get('phone','')
+    if subject.get('_public_only'):
+        categories = {
+            'independent bookstore': r'\bindependent (?:bookstore|book shop)\b',
+            'bookstore': r'\b(?:we are|is) (?:an? |the )?(?:used |local )?(?:bookstore|book shop)\b',
+            'toy store': r'\b(?:we are|is) (?:an? |the )?(?:independent )?(?:toy store|toy shop)\b',
+            'gift shop': r'\b(?:visit|browse|shop at) our gift shop\b',
+            'museum gift shop': r'\bmuseum gift shop\b',
+            'board game store': r'\b(?:we are|is) (?:an? |the )?(?:board game|tabletop game) store\b',
+            'comic book store': r'\b(?:we are|is) (?:an? |the )?comic book (?:store|shop)\b',
+            'record store': r'\b(?:we are|is) (?:an? |the )?(?:independent )?record (?:shop|store)\b',
+            'antiques store': r'\b(?:we are|is) (?:an? |the )?(?:antique or vintage |antique[s]? )?(?:antique|antiques) (?:store|shop|dealer)\b',
+            'art gallery': r'\b(?:we are|is) (?:an? |the )?(?:fine art |contemporary )?(?:art gallery|gallery)\b',
+            'frame shop': r'\b(?:we offer|we specialize in) (?:high.quality )?(?:custom picture framing|custom framing)\b',
+            'clothing boutique': r'\b(?:we are|is) (?:an? |the )?(?:clothing|fashion|women.s) boutique\b',
+            'natural foods store': r'\b(?:we are|is) (?:an? |the )?(?:natural food[s]?|health food) (?:market|store)\b',
+        }
+        for category, pattern in categories.items():
+            page = next((p for p in verified if p['url'].startswith('https://') and
+                         re.search(pattern,p.get('text',''),re.I)),None)
+            if page:
+                match = re.search(pattern,page['text'],re.I)
+                evidence = _evidence('business_category',match.group(),page,'已核实官网明确说明商家类别')
+                base['evidence'].append({**evidence,'value':category})
+                break
     # Closure notices on the site block readiness, even when a valid contact exists.
     if any(re.search(r"permanently closed|permanent closure|closed permanently|ceased trading",p.get("text",""),re.I) for p in verified):
         return dict(base,state="identity_review",error="官网出现永久关闭信息，营业状态待核实")
     emails = []
     for page in pages:
-        if page.get("error") or page.get("blocked") or urlsplit(page["url"]).hostname.removeprefix("www.") not in domains:
+        if page.get("error") or page.get("blocked") or page.get('status',0)>=400 or urlsplit(page["url"]).hostname.removeprefix("www.") not in domains:
             continue
         contact_page = bool(re.search(r"contact|about|service|visit",page["url"],re.I))
         text = page.get("text","")
@@ -224,6 +260,13 @@ def assess(subject, observation):
             return dict(base,state='access_blocked',error='官网已核实，但联系页面查询受限；邮箱尚未确认')
         if any(page.get('error') or (page.get('status') or 0)>=400 for page in relevant):
             return dict(base,state='network_error',error='官网已核实，但部分联系页面未能读取；邮箱尚未确认')
+    if not emails and base['read_warnings']:
+        return dict(base,state='network_error',error='联系页面未完整读完；邮箱尚未确认')
+    if not emails:
+        base['contact_form_present']=any(p.get('contact_form_present') and not p.get('error')
+                                         and not p.get('blocked') and p.get('status',0)<400
+                                         and (urlsplit(p['url']).hostname or '').removeprefix('www.') in domains
+                                         for p in pages)
     return dict(base,state="complete" if emails else "no_public_email",error="" if emails else "已核实官网；已读页面未发现可核实公开业务角色邮箱")
 
 class MerchantEnrichment:
@@ -238,6 +281,7 @@ class MerchantEnrichment:
         self.timeout_seconds=max(5,min(30,int(timeout_seconds)))
         self.max_attempts=max(1,min(5,int(max_attempts)))
         self.worker_error=''
+        self.archive_subject = None
         with closing(self._db()) as db, db:
             db.executescript('''CREATE TABLE IF NOT EXISTS enrichment_jobs(id TEXT PRIMARY KEY,created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS enrichment_items(job_id TEXT NOT NULL,merchant_id INTEGER NOT NULL,state TEXT NOT NULL,
@@ -263,11 +307,15 @@ class MerchantEnrichment:
             db.row_factory=sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             marks=','.join('?' for _ in ids)
-            return {r["id"]:dict(r) for r in db.execute(f"SELECT id,business_name,formatted_address,phone,city,state,website FROM lead_discovery_results WHERE id IN ({marks})",ids)}
+            subjects = {r["id"]:dict(r) for r in db.execute(f"SELECT id,business_name,formatted_address,phone,city,state,website FROM lead_discovery_results WHERE id IN ({marks})",ids)}
+            if self.archive_subject is not None:
+                subjects.update((key,self.archive_subject(key)) for key in ids if archive_id(key))
+            return subjects
 
     def submit(self, merchant_ids, website_hints=None, *, job_id=None):
         ids=list(dict.fromkeys(merchant_ids))
-        if not ids or len(ids)>100 or any(type(i) is not int or i<=0 for i in ids):
+        if not ids or len(ids)>100 or any(not (type(i) is int and i>0 or
+                                              self.archive_subject is not None and archive_id(i)) for i in ids):
             raise ValueError("请选择 1–100 条有效商家记录")
         subjects=self._subjects(ids)
         if set(subjects)!=set(ids):
@@ -306,7 +354,7 @@ class MerchantEnrichment:
         if runtime['error']:
             return {'hinted':bool(hints),'status':'dependency_unavailable','error':runtime['error']}
         started=time.monotonic();map_lookup=subject.get('_prior_map_lookup') if hints else None
-        if not hints and subject.get('city') and subject.get('state')=='WA':
+        if not hints and not subject.get('_public_only') and subject.get('city') and subject.get('state')=='WA':
             from merchant_map_lookup import resolve_map_website
             map_lookup=resolve_map_website(subject,self.path.parent/'email-map-lookups',budget_seconds=60)
             if map_lookup.get('state')=='identity_review':
@@ -368,9 +416,12 @@ class MerchantEnrichment:
             try:
                 subject=self._subjects([row['merchant_id']])[row['merchant_id']]
                 prior=json.loads(row['result_json'])
-                if prior.get('map_lookup',{}).get('hints') and json.loads(row['hints_json']):
+                hints = json.loads(row['hints_json'])
+                if archive_id(row['merchant_id']) and hints != [subject['website']]:
+                    raise ValueError('官网或商家资料已改变，请用当前资料重试。')
+                if prior.get('map_lookup',{}).get('hints') and hints:
                     subject['_prior_map_lookup']=prior['map_lookup']
-                observation=self._observe(subject,json.loads(row['hints_json']))
+                observation=self._observe(subject,hints)
                 result=assess(subject,observation)
                 if 'dependency_unavailable' in result.get('error',''):
                     result['state']='dependency_unavailable'

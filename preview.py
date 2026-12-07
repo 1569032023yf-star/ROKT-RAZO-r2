@@ -79,9 +79,10 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
             cities.sort(key=lambda city:city['position'])
             counts={state:sum(city['status']==state for city in cities) for state in ('finished','skipped','running','queued')}
             counts['blocked']=sum(city['status'] in ('failed','interrupted') for city in cities)
-            batch={'id':batch_id,'cities':cities,'counts':counts,'closed':counts['finished']+counts['skipped']==len(cities)}
+            batch={'id':batch_id,'cities':cities,'counts':counts,'closed':counts['finished']+counts['skipped']==len(cities),
+                   'safe_skip':bool(anchor['batch'] and anchor['batch'].get('safe_skip'))}
         return {**old,'runs':runs,'mode':'local_multi_source','maps_queue_paused':maps.pause_file.exists(),'maps_pause_reason':maps.pause_reason(),
-                'maps_queue_head':head,'maps_batch':batch,'maps_update_version':UPDATE_VERSION}
+                'maps_queue_head':head,'maps_batch':batch,'maps_update_version':UPDATE_VERSION,'maps_safe_skip_supported':True}
     def maps_run_id(value):
         if not isinstance(value,str) or str(UUID(value))!=value:
             raise ValueError('地图任务编号无效')
@@ -184,6 +185,8 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                 if not self.trusted():
                     return self.send(403,{'error':'需要本机会话'})
                 try:
+                    if parse_qs(urlsplit(self.path).query).get('summary')==['1']:
+                        return self.send(200,outreach.availability())
                     return self.send(200,{'activities':outreach.list()})
                 except sqlite3.Error:
                     return self.send(503,{'error':'发信活动暂时无法读取。'})
@@ -294,12 +297,16 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                         return self.send(200,outreach.selection(body))
                     if action=='review':
                         return self.send(200,outreach.review(body.get('rules')))
+                    if action=='review-categories':
+                        return self.send(200,outreach.review_categories(body.get('rules')))
                     key=body.get('id')
                     if not isinstance(key,str) or str(UUID(key))!=key:
                         raise ValueError('发信活动编号无效。')
                     if action=='confirm':
                         return self.send(200,outreach.confirm(key))
-                    if action in ('pause','resume','cancel'):
+                    if action=='read-draft':
+                        return self.send(200,outreach.draft(key))
+                    if action in ('pause','resume','cancel','delete-draft'):
                         return self.send(200,outreach.control(key,action))
                     if action=='followup' and isinstance(body.get('merchant'),str) and type(body.get('count')) is int:
                         return self.send(200,outreach.followup(key,body['merchant'],body['count']))
@@ -403,6 +410,10 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                         mail,template_qa.settings_from(dashboard.template_qa_settings),maps_run_id(body['id']),body['confirmed']))
                 if self.path in ("/api/mail-plans", "/api/mail-plan-check"):
                     diagnose=self.path == "/api/mail-plan-check"
+                    if not diagnose and body.get('action')=='delete-draft':
+                        if set(body)!={'action','id'}:
+                            raise ValueError('请选择要删除的邮件草稿。')
+                        return self.send(200,scheduler.delete_draft(maps_run_id(body['id'])))
                     if not diagnose and body.get('internal_test') is True:
                         version=body.get('template_version')
                         if set(body)-{'internal_test','template_version'} or (version is not None and
@@ -416,14 +427,14 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
                     return self.send(200,mail.create(body,enrichment=items,workspace=merchants,validate=validate,
                                                      diagnose=diagnose))
                 field = "place_ids" if self.path == "/api/queue" else "place_id"
-                if not isinstance(body, dict) or set(body) not in ({"request_id", field},{"request_id",field,"source"},{"request_id",field,"source","limit_per_query"}):
+                if not isinstance(body, dict) or not {'request_id',field}<=body.keys() or body.keys()-{'request_id',field,'source','limit_per_query','safe_skip'}:
                     raise ValueError("请求字段无效")
                 source=body.get('source','seattle_active_licenses')
                 if source not in ('seattle_active_licenses','browser_maps'):raise ValueError('采集来源无效')
                 ids=body[field] if field=='place_ids' else [body[field]]
-                if source=='browser_maps':maps.submit_batch(body['request_id'],ids,limit_per_query=body.get('limit_per_query'))
+                if source=='browser_maps':maps.submit_batch(body['request_id'],ids,limit_per_query=body.get('limit_per_query'),safe_skip=body.get('safe_skip',False))
                 else:
-                    if 'limit_per_query' in body:raise ValueError('每类数量只适用于地图来源')
+                    if body.keys()&{'limit_per_query','safe_skip'}:raise ValueError('每类数量及安全跳过只适用于地图来源')
                     tasks.submit_batch(body['request_id'],ids)
             except ValueError as error:
                 return self.send(400, {"error": str(error)})

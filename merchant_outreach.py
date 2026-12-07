@@ -3,12 +3,14 @@ from collections import Counter
 from contextlib import closing, nullcontext
 from datetime import date, datetime, time, timedelta
 import json
+import re
 import sqlite3
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 
 from development.local_dashboard_v3_candidate import template_qa, templates
 from inventory_source.timezone_resolver import RESOLVED, resolve_timezone
-from merchant_mail_schedule import (MIN_SEND_DELAY_SECONDS, NEW_OUTREACH_TARGET, TEST_RECIPIENT,
+from merchant_mail_schedule import (ACCOUNT_DAILY_LIMIT, ACCOUNT_SEND_ZONE, MIN_SEND_DELAY_SECONDS, NEW_OUTREACH_TARGET, TEST_RECIPIENT,
                                     now, stamp, wall_time, zone)
 from merchant_workspace import EXCLUDED, archive_id
 import merchant_correspondence
@@ -22,6 +24,17 @@ CONTACT_FILTERS = ('','email','missing','social','found','pending','unscheduled'
                    'checked_missing','identity_review','recontact','manual')
 CONTACT_IDENTITY = ('state','formatted_address','phone','website')
 ACTIVE = ('active', 'paused')
+CATEGORY_NAMES = {
+    'toy': {"toy store","game store","board game store","tabletop game store","card game store","puzzle store",
+            "family game store","independent toy store","game and hobby store"},
+    'book': {"book store","bookstore","independent bookstore","comic store","comic book store"},
+    'gift': {"gift shop","independent gift store","souvenir store","tourist gift shop","local gift shop"},
+    'museum': {"museum store","museum gift shop","visitor center store","visitor center gift shop",
+               "museum shop","attraction gift shop"},
+    'retail': {"general store","retail store","local specialty retailer","specialty retailer","independent retailer",
+               "educational store","educational supply store","teacher supply store","children's store","hobby store"},
+}
+CATEGORY_BY_NAME={label:category for category,names in CATEGORY_NAMES.items() for label in names}
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS dashboard_outreach_selections(
     id TEXT PRIMARY KEY, created INTEGER NOT NULL, snapshot TEXT NOT NULL);
@@ -78,13 +91,71 @@ def matches(row, query):
             and any(query['industry'] in label.casefold() for label in industry))
 
 
+def merchant_category(row):
+    def classify(value):
+        return CATEGORY_BY_NAME.get(' '.join(str(value or '').strip().lower().replace('_',' ').split()))
+    primary=classify(row.get('primary_type'))
+    result=(row.get('enrichment') or {}).get('result') or {}
+    def official_host(value):
+        try:
+            return (urlsplit(value).hostname or '').removeprefix('www.')
+        except ValueError:
+            return ''
+    official=official_host(row.get('verified_website') or row.get('website') or '')
+    evidence=set()
+    for item in result.get('evidence',[]):
+        if (item.get('field')!='business_category' or not item.get('excerpt')
+                or not re.fullmatch('[0-9a-f]{64}',item.get('content_sha256') or '')):
+            continue
+        source=item.get('url') or ''
+        if official and source.startswith('https://') and official_host(source)==official:
+            evidence.add(classify(item.get('value')))
+    evidence.discard(None)
+    if primary=='retail' and len(evidence)==1:
+        return next(iter(evidence))
+    compatible=evidence-{'retail',primary}
+    if primary and not compatible:
+        return primary
+    if primary=='gift' and compatible=={'museum'}:
+        return 'museum'
+    return next(iter(evidence)) if not primary and len(evidence)==1 else None
+
+
+def allocate_categories(capacities, total, overrides):
+    count=min(total,sum(capacities.values()))
+    if overrides:
+        if sum(overrides.values())>total:
+            raise ValueError('各类型分配人数的总和不能超过本次联系目标。')
+        return {key:min(capacity,overrides.get(key,0)) for key,capacity in capacities.items()}
+    if not count:
+        return dict.fromkeys(capacities,0)
+    population=sum(capacities.values())
+    portions={key:divmod(count*size,population) for key,size in capacities.items()}
+    result={key:part[0] for key,part in portions.items()}
+    for key in sorted(portions,key=lambda key:-portions[key][1])[:count-sum(result.values())]:
+        result[key]+=1
+    return result
+
+
 def validate_rules(data, clock):
-    if not isinstance(data,dict) or set(data)!={'scope','version','product','total','daily',
-            'start','end','local_time','account_zone','include_new'}:
+    shared={'scope','product','total','daily','start','end','local_time','account_zone','include_new'}
+    segmented=isinstance(data,dict) and data.get('schema')==2
+    fields={'schema','segments','allocation','mode'} if segmented else {'version'}
+    if not isinstance(data,dict) or set(data)!=shared|fields:
         raise ValueError('请填写完整的活动规则。')
+    if segmented:
+        segments,allocation=data['segments'],data['allocation']
+        if (data['mode'] not in ('auto','single') or not isinstance(segments,dict)
+                or any(k not in templates.OUTREACH_TYPES or not isinstance(t,dict)
+                       or not isinstance(t.get('id'),str) or type(t.get('version')) is not int or t['version']<=0
+                       for k,t in segments.items())
+                or not isinstance(allocation,dict)
+                or any(k not in templates.OUTREACH_TYPES or type(v) is not int or v<0 for k,v in allocation.items())):
+            raise ValueError('请检查模板匹配和各类型分配人数。')
     if (type(data['total']) is not int or not 1<=data['total']<=MAX_RECIPIENTS
             or type(data['daily']) is not int or not 1<=data['daily']<=NEW_OUTREACH_TARGET
-            or type(data['version']) is not int or data['version']<=0 or type(data['include_new']) is not bool
+            or (not segmented and (type(data['version']) is not int or data['version']<=0))
+            or type(data['include_new']) is not bool
             or not isinstance(data['product'],str) or len(data['product'])>150 or set(data['product'])&{'\r','\n'}):
         raise ValueError('请核对人数、每日上限和模板版本。')
     zone(data['account_zone'])
@@ -100,9 +171,10 @@ def validate_rules(data, clock):
             'local_time':local.isoformat(timespec='minutes'),'product':data['product'].strip()}
 
 
-def slot(rules, merchant_zone, clock, reserved, counts):
+def slot(rules, merchant_zone, clock, reserved, counts, account_counts):
     """Keep each appointment inside the merchant's weekday window."""
     target, account = zone(merchant_zone),zone(rules['account_zone'])
+    billing_zone=zone(ACCOUNT_SEND_ZONE)
     day = max(date.fromisoformat(rules['start']),datetime.fromtimestamp(clock,target).date())
     end = date.fromisoformat(rules['end'])
     while day<=end:
@@ -117,10 +189,15 @@ def slot(rules, merchant_zone, clock, reserved, counts):
                     due=other+MIN_SEND_DELAY_SECONDS
             while due<close:
                 account_day = datetime.fromtimestamp(due,account).date()
-                if counts[account_day]<rules['daily']:
-                    return due,account_day
-                midnight = datetime.combine(account_day+timedelta(days=1),time(),account)
-                due=max(due+MIN_SEND_DELAY_SECONDS,int(midnight.timestamp()))
+                billing_day=datetime.fromtimestamp(due,billing_zone).date()
+                delays=[]
+                if counts[account_day]>=rules['daily']:
+                    delays.append(datetime.combine(account_day+timedelta(days=1),time(),account))
+                if account_counts[billing_day]>=ACCOUNT_DAILY_LIMIT:
+                    delays.append(datetime.combine(billing_day+timedelta(days=1),time(),billing_zone))
+                if not delays:
+                    return due,account_day,billing_day
+                due=max(due+MIN_SEND_DELAY_SECONDS,*(int(midnight.timestamp()) for midnight in delays))
                 for other in sorted(reserved):
                     if due+MIN_SEND_DELAY_SECONDS<=other:
                         break
@@ -218,9 +295,11 @@ class Outreach:
                 'examples':snapshot.get('examples',[]),
                 'rows':snapshot['rows'][index-1:index-1+count]}
 
-    def _prepare(self, rules, clock, excluded=()):
+    def _prepare(self, rules, clock, excluded=(), *, statistics=None):
         rows, skipped, _ = self._candidates(rules['scope'],excluded=excluded)
         results,rejected = [],Counter(skipped)
+        segmented=rules.get('schema')==2
+        counts=Counter()
         for row in rows:
             resolved,status = resolve_timezone(row['city'],row['state'])
             name=row['lead_zone'] or (resolved if status==RESOLVED else '')
@@ -231,20 +310,121 @@ class Outreach:
             entry={'merchant_id':row['id'],'merchant':row['business_name'],'city':row['city'],
                    'to':row['recipient'],
                    'outreach_identity':{key:row.get(key) or '' for key in CONTACT_IDENTITY}}
+            if segmented:
+                category=merchant_category(row)
+                if category is None:
+                    rejected['商家类型待核实']+=1
+                    continue
+                counts[category]+=1
+                entry['outreach_category']=category
+                if category not in rules['segments']:
+                    rejected['缺少已发布模板：'+templates.OUTREACH_TYPES[category]]+=1
+                    continue
             results.append({'entry':entry,'zone':name,'organization':row['organization'],
-                            'contact_name':row['contact_name'] or ''})
+                            'contact_name':row.get('contact_name') or ''})
+        if segmented:
+            if statistics is not None:
+                statistics.update(counts)
+            available=Counter(item['entry']['outreach_category'] for item in results)
+            allocation=allocate_categories(available,rules['total'],rules['allocation'])
+            chosen=[]
+            for item in results:
+                category=item['entry']['outreach_category']
+                if allocation[category]:
+                    chosen.append(item)
+                    allocation[category]-=1
+            return chosen,dict(rejected)
         return results,dict(rejected)
 
     def _freeze(self,rules,slots,*,allow_deleted=False):
         frozen=[]
         for item in slots:
             entry=item['entry']
-            snapshot,_=templates.render(self.mail.store,rules['version'],{'merchant_name':entry['merchant'],
+            segment=rules['segments'][entry['outreach_category']] if rules.get('schema')==2 else None
+            version=segment['version'] if segment else rules['version']
+            snapshot,_=templates.render(self.mail.store,version,{'merchant_name':entry['merchant'],
                 'contact_name':item['contact_name'],'product_name':rules['product']},allow_deleted=allow_deleted)
+            if segment and snapshot['template_id']!=segment['id']:
+                raise ValueError('模板关联已变化，请重新预览。')
             templates.require_customer_body(snapshot)
             frozen.append({**item,'entry':{**snapshot,**entry,
                            'template':snapshot['template_id']+'@'+str(snapshot['version'])}})
         return frozen
+
+    def availability(self):
+        clock=now()
+        published={key:True for row in templates.catalog(self.mail.store)
+                   if row['published'] and not row['archived'] for key in row['types']}
+        statistics={}
+        self._prepare({'schema':2,'segments':published,'scope':scope({}),'total':0,'allocation':{}},
+                      clock,statistics=statistics)
+        return {'eligible':sum(statistics.values()),
+                'available':sum(statistics.get(key,0) for key in published),'checked_at':clock}
+
+    def review_categories(self, value):
+        clock=now()
+        if not isinstance(value,dict):
+            raise ValueError('请检查人数、模板和发送时间。')
+        permitted={'scope','total','start','local_time','mode','version','end','daily','allocation','product','include_new'}
+        if set(value)-permitted:
+            raise ValueError('含有无法识别的活动规则。')
+        if type(value.get('total')) is not int or not 1<=value['total']<=MAX_RECIPIENTS:
+            raise ValueError('请输入 1–1000 家的联系目标。')
+        mode=value.get('mode','auto')
+        catalog=templates.catalog(self.mail.store)
+        published={row['published']['version']:row for row in catalog if row['published'] and not row['archived']}
+        if mode=='single' and (type(value.get('version')) is not int or value['version'] not in published):
+            raise ValueError('统一话术需要选择一份当前已发布的模板。')
+        segments={}
+        for category in templates.OUTREACH_TYPES:
+            options=[version for version,row in published.items() if category in row['types']]
+            version=value.get('version') if mode=='single' else max(options,default=None)
+            if version is not None:
+                segments[category]={'id':published[version]['template_id'],'version':version,'name':published[version]['name']}
+        try:
+            start=date.fromisoformat(value.get('start'))
+        except (ValueError,TypeError):
+            raise ValueError('请填写有效的开始日期。') from None
+        day=value.get('daily',ACCOUNT_DAILY_LIMIT)
+        if type(day) is not int or not 1<=day<=ACCOUNT_DAILY_LIMIT:
+            raise ValueError('每日上限请选择 1–20 封。')
+        end=value.get('end') or (start+timedelta(days=min(365,max(30,2*value['total']//day+14)))).isoformat()
+        rules=validate_rules({'schema':2,'mode':mode,'segments':segments,'allocation':value.get('allocation',{}),
+            'scope':value.get('scope',{}),'total':value['total'],'daily':day,'start':start.isoformat(),'end':end,
+            'local_time':value.get('local_time','10:00'),'account_zone':ACCOUNT_SEND_ZONE,
+            'product':value.get('product',''),'include_new':value.get('include_new',False)},clock)
+        statistics={}
+        items,skipped=self._prepare(rules,clock,statistics=statistics)
+        key=str(uuid4())
+        with closing(self.mail.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            appointments=self._freeze(rules,self._appointments(db,key,rules,items,clock))
+            if len(appointments)<len(items):
+                skipped['设定期限内没有可用发送时段']=len(items)-len(appointments)
+            if appointments:
+                snapshot={'items':appointments,'skipped':skipped,'eligible':sum(statistics.values()),'statistics':statistics}
+                db.execute('INSERT INTO dashboard_outreach(id,created,status,rules,preview) VALUES(?,?,?,?,?)',
+                           (key,clock,'draft',json.dumps(rules,ensure_ascii=False),json.dumps(snapshot,ensure_ascii=False)))
+            gates=[message for _,message in self.scheduler._gate_issues(db,False,self.scheduler.settings())]
+        return self._category_preview(rules,key if appointments else None,statistics,appointments,skipped,gates)
+
+    @staticmethod
+    def _category_preview(rules,key,statistics,appointments,skipped,gates):
+        samples={}
+        entries=[]
+        for item in appointments:
+            entry=item['entry']
+            category=entry['outreach_category']
+            samples.setdefault(category,entry)
+            entries.append({'merchant':entry['merchant'],'to':entry['to'],'category':category,
+                            'when':stamp(item['due'],item['zone']),'account_when':stamp(item['due'],ACCOUNT_SEND_ZONE)})
+        amounts=Counter(entry['category'] for entry in entries)
+        return {'id':key,'eligible':sum(statistics.values()),'available':sum(statistics.get(k,0) for k in rules['segments']),
+                'entries':entries,'skipped':skipped,'gate':gates[0] if gates else '',
+                'gates':gates,'rules':rules,'batches':(len(entries)+39)//40,
+                'categories':[{'key':k,'label':label,'eligible':statistics.get(k,0),'allocated':amounts[k],
+                               'template':rules['segments'].get(k),'preview':samples.get(k)}
+                              for k,label in templates.OUTREACH_TYPES.items()]}
 
     def review(self, data):
         clock=now()
@@ -274,16 +454,21 @@ class Outreach:
         placed=[row[0] for row in db.execute('''SELECT d.due FROM dashboard_mail_dispatch d
             JOIN dashboard_outreach_plans p USING(plan_id) WHERE p.activity_id=?''',(key,))]
         counts=Counter(datetime.fromtimestamp(due,account).date() for due in placed)
+        billing_zone=zone(ACCOUNT_SEND_ZONE)
+        account_counts=Counter(datetime.fromtimestamp(row[0],billing_zone).date() for row in db.execute(
+            "SELECT CASE WHEN attempted_at IS NULL THEN due ELSE attempted_at END FROM dashboard_mail_dispatch "
+            "WHERE lead_id IS NOT NULL AND (status IN ('scheduled','sending') OR attempted_at IS NOT NULL)"))
         slots=[]
         remaining=max(0,rules['total']-len(placed))
         for item in items:
             if len(slots)>=remaining:
                 break
-            booking=slot(rules,item['zone'],clock,reserved,counts)
+            booking=slot(rules,item['zone'],clock,reserved,counts,account_counts)
             if booking:
-                due,day=booking
+                due,day,billing_day=booking
                 reserved.append(due)
                 counts[day]+=1
+                account_counts[billing_day]+=1
                 slots.append({**item,'due':due})
         return sorted(slots,key=lambda item:item['due'])
 
@@ -295,6 +480,10 @@ class Outreach:
         slots=items if reviewed else self._freeze(rules,self._appointments(db,key,rules,items,clock),allow_deleted=True)
         batch_index=db.execute('SELECT count(*) FROM dashboard_outreach_plans WHERE activity_id=?',(key,)).fetchone()[0]
         added, skipped = 0,Counter()
+        billing_zone=zone(ACCOUNT_SEND_ZONE)
+        account_counts=Counter(datetime.fromtimestamp(row[0],billing_zone).date() for row in db.execute(
+            "SELECT CASE WHEN attempted_at IS NULL THEN due ELSE attempted_at END FROM dashboard_mail_dispatch "
+            "WHERE lead_id IS NOT NULL AND (status IN ('scheduled','sending') OR attempted_at IS NOT NULL)"))
         if len(slots)<len(items):
             skipped['剩余期限或总量没有可用时段']+=len(items)-len(slots)
         for offset in range(0,len(slots),NEW_OUTREACH_TARGET):
@@ -302,6 +491,10 @@ class Outreach:
             entries=[]
             for item in slots[offset:offset+NEW_OUTREACH_TARGET]:
                 entry=item['entry']
+                billing_day=datetime.fromtimestamp(item['due'],billing_zone).date()
+                if account_counts[billing_day]>=ACCOUNT_DAILY_LIMIT:
+                    skipped['账户当天的发送名额已被占用，请重新预览']+=1
+                    continue
                 if item['due']<=clock or db.execute("""SELECT 1 FROM dashboard_mail_dispatch
                         WHERE status IN ('scheduled','sending') AND abs(due-?)<?""",
                         (item['due'],MIN_SEND_DELAY_SECONDS)).fetchone():
@@ -325,6 +518,7 @@ class Outreach:
                     VALUES(?,?,?,?,?,?,?,?,?,'scheduled')''',
                     (plan_id,len(entries),str(entry['merchant_id']),lead['id'],entry['to'],
                      json.dumps(entry,ensure_ascii=False),item['zone'],item['due'],key))
+                account_counts[billing_day]+=1
                 entries.append(entry)
             if entries:
                 db.execute('INSERT INTO dashboard_outreach_plans VALUES(?,?)',(plan_id,key))
@@ -369,7 +563,16 @@ class Outreach:
                 raise ValueError('核对快照已过期，请重新核对。')
             rules=validate_rules(json.loads(row['rules']),clock)
             preview=json.loads(row['preview'])
+            if rules.get('schema')==2:
+                gate=self.scheduler._gate(db,False,self.scheduler.settings())
+                if gate:
+                    raise ValueError(gate)
+                if any(not templates.published_version(self.mail.store,version)
+                       for version in {item['entry']['version'] for item in preview['items']}):
+                    raise ValueError('有模板已归档或发布了新版本，请重新预览。')
             added,rejected=self._schedule(db,key,rules,preview['items'],clock,reviewed=True)
+            if rules.get('schema')==2 and added!=len(preview['items']):
+                raise ValueError('部分商家或发送时间已变化，请重新预览。'+'；'.join(rejected))
             counter=Counter(preview['skipped'])
             counter.update(rejected)
             db.execute("UPDATE dashboard_outreach SET status='active',preview=?,next_scan=? WHERE id=?",
@@ -377,13 +580,35 @@ class Outreach:
                         clock+SCAN_SECONDS,key))
         return {'id':key,'scheduled':added,'replayed':False,'skipped':rejected}
 
+    def draft(self,key):
+        with closing(self.mail.connect()) as db:
+            row=db.execute("SELECT rules,preview FROM dashboard_outreach WHERE id=? AND status='draft'",(key,)).fetchone()
+            if not row:
+                raise ValueError('找不到此草稿，请刷新列表。')
+            rules,snapshot=map(json.loads,row)
+            if rules.get('schema')!=2:
+                raise ValueError('旧版活动草稿可以删除后重新安排。')
+            return self._category_preview(rules,key,snapshot['statistics'],snapshot['items'],snapshot['skipped'],
+                                          [message for _,message in self.scheduler._gate_issues(db,False,self.scheduler.settings())])
+
     def control(self, key, action):
         with closing(self.mail.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            if action=='delete-draft':
+                if not db.execute("DELETE FROM dashboard_outreach WHERE id=? AND status='draft'",(key,)).rowcount:
+                    raise ValueError('只能删除未确认的草稿。')
+                return {'id':key,'status':'deleted'}
             target,required={'pause':('paused','active'),'resume':('active','paused'),
                              'cancel':('cancelled',None)}[action]
             if action=='resume' and self._risk(db,key,now()):
                 raise ValueError('仍有未核对的发送结果，或近期退信、拒收过多。')
+            if action=='cancel':
+                states={row[0] for row in db.execute('''SELECT d.status FROM dashboard_mail_dispatch d
+                    JOIN dashboard_outreach_plans p USING(plan_id) WHERE p.activity_id=?''',(key,))}
+                if states & {'sending','unknown'}:
+                    raise ValueError('还有正在投递或结果待核对的邮件。请先核对发送回执。')
+                if 'accepted' in states:
+                    target='stopped'
             result=db.execute("""UPDATE dashboard_outreach SET status=?,reason='' WHERE id=?
                 AND status IN ('active','paused') AND (? IS NULL OR status=?)""",(target,key,required,required))
             if not result.rowcount:
@@ -455,6 +680,14 @@ class Outreach:
         """Admit newly eligible merchants only within already confirmed rules."""
         with closing(self.mail.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute('''UPDATE dashboard_outreach AS a SET status='completed'
+              WHERE status='active' AND NOT EXISTS(
+                SELECT 1 FROM dashboard_mail_dispatch d JOIN dashboard_outreach_plans p USING(plan_id)
+                WHERE p.activity_id=a.id AND d.status IN ('scheduled','sending','unknown'))
+              AND (json_extract(rules,'$.include_new')=0 OR json_extract(rules,'$.end')<?
+                   OR json_extract(rules,'$.total')<=(SELECT count(*) FROM dashboard_mail_dispatch d
+                     JOIN dashboard_outreach_plans p USING(plan_id) WHERE p.activity_id=a.id))''',
+                ((datetime.fromtimestamp(clock,zone(ACCOUNT_SEND_ZONE)).date()-timedelta(days=1)).isoformat(),))
             active=db.execute("SELECT * FROM dashboard_outreach WHERE status='active' AND next_scan<=? ORDER BY next_scan",
                               (clock,)).fetchall()
             row=next((a for a in active if json.loads(a['rules'])['include_new']),None)
@@ -465,13 +698,16 @@ class Outreach:
             if self._risk(db,key,clock):
                 db.execute("UPDATE dashboard_outreach SET status='paused',reason='风险门禁暂停' WHERE id=?",(key,))
                 return
-            previous=db.execute('''SELECT d.merchant,d.recipient,l.organization_key FROM dashboard_mail_dispatch d
+            previous=db.execute('''SELECT d.merchant,d.recipient,l.organization_key,d.snapshot FROM dashboard_mail_dispatch d
                      JOIN dashboard_outreach_plans p USING(plan_id) LEFT JOIN leads l ON l.id=d.lead_id
                      WHERE p.activity_id=?''',(key,)).fetchall()
             db.execute('UPDATE dashboard_outreach SET next_scan=? WHERE id=?',(clock+SCAN_SECONDS,key))
         if len(previous)>=rules['total'] or datetime.fromtimestamp(clock,zone(rules['account_zone'])).date()>date.fromisoformat(rules['end'])+timedelta(days=1):
             return
         excluded=tuple([r[i] for r in previous if r[i]] for i in range(3))
+        if rules.get('schema')==2 and rules['allocation']:
+            prior=Counter(json.loads(r[3]).get('outreach_category') for r in previous)
+            rules['allocation']={k:max(0,count-prior[k]) for k,count in rules['allocation'].items()}
         items,_=self._prepare(rules,clock,excluded)
         with closing(self.mail.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -482,7 +718,7 @@ class Outreach:
     def list(self):
         summary=[]
         with closing(self.mail.connect()) as db, closing(merchant_correspondence._store(self.mail)) as mailbox:
-            for row in db.execute("SELECT * FROM dashboard_outreach WHERE status!='draft' ORDER BY created DESC"):
+            for row in db.execute("SELECT * FROM dashboard_outreach ORDER BY created DESC"):
                 key=row['id']
                 rules=json.loads(row['rules'])
                 preview=json.loads(row['preview'])
@@ -508,6 +744,7 @@ class Outreach:
                                             'count':len(records),'subject':records[0]['subject']})
                 summary.append({'id':key,'status':row['status'],'reason':row['reason'],'rules':rules,'counts':dict(counts),
                     'eligible':max(preview['eligible'],len(messages)),'total':len(messages),'replies':replies,
+                    'batches':list(dict.fromkeys(message['plan_id'] for message in messages)),
                     'followup':followup,'followed':followed,'reasons':dict(reasons),
                     'next_due':stamp(next_due,rules['account_zone']) if next_due else None})
         return summary

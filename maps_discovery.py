@@ -212,7 +212,9 @@ class MapsDiscovery:
             return {'status':'dependency_unavailable','error':execution['error'],'results':[],'request_count':0,'terminal_evidence':'unconfirmed'}
         try:
             if not execution['timed_out']:
-                return json.loads(out.strip().splitlines()[-1])
+                result=json.loads(out.strip().splitlines()[-1])
+                result['browser_stopped']=execution.get('returncode')==0
+                return result
         except (ValueError,IndexError):
             return {'status':'network_error','error':('PUBLIC_MAPS_BROWSER_FAILURE: '+(err or out)[-500:]),'results':[],'request_count':1,'terminal_evidence':'unconfirmed'}
         retained=[]

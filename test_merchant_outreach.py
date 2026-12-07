@@ -17,7 +17,7 @@ from merchant_outreach import Outreach, slot
 class OutreachTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        tasks = InventoryTasks(root/'inventory',live=True)
+        tasks = self.tasks = InventoryTasks(root/'inventory',live=True)
         self.mail = MailPreview(tasks.path,store=root/'dashboard')
         self.settings = {**PROFILE,'BD_SMTP_PASS':'fixture','BD_IMAP_PASS':'fixture','BD_TEST_MODE':'false'}
         self.scheduler = Schedule(self.mail,lambda:self.settings)
@@ -49,6 +49,81 @@ class OutreachTests(unittest.TestCase):
             db.execute("INSERT INTO dashboard_contact VALUES(?,?,'https://example.invalid','','1')",(index,email))
             row = self.mail.contact(db,index)
         self.rows.append({**row,'primary_type':'Book store'})
+
+    def resolve_fixture_unknown(self,row):
+        with closing(self.mail.connect()) as db, db:
+            db.execute("UPDATE dashboard_mail_dispatch SET status='accepted' WHERE plan_id=? AND position=?",(row['plan_id'],row['position']))
+
+    def category_templates(self):
+        mapping={}
+        for key,name in [('toy','Toy store'),('book','Book store'),('gift','Gift shop'),('museum','Museum shop')]:
+            template=templates.manage(self.mail.store,{'action':'create','name':name,'types':[key]})
+            tid=template['template_id']
+            saved=templates.save(self.mail.store,{'template_id':tid,'revision':0,'subject':name+' for {{merchant_name}}',
+                'html':'<p>'+name+'</p>','text':name})
+            version=saved['version']['version']
+            templates.publish(self.mail.store,{'version':version,'expected':None})
+            mapping[key]=(tid, version,name)
+        return mapping
+
+    def add_categories(self):
+        types=['Toy store','Book store','Gift shop','Museum shop']
+        for index in range(1,65):
+            self.add(index)
+            self.rows[-1]['primary_type']=types[(index-1)%len(types)]
+        self.add(65,email='book1@example.invalid')
+        self.rows[-1]['primary_type']='Toy store'
+        self.add(66)
+        self.rows[-1]['primary_type']='Retail store'
+        self.add(67)
+        self.rows[-1]['primary_type']=''
+        with closing(self.mail.connect()) as db, db:
+            db.execute("UPDATE leads SET organization_key='shared-org' WHERE id IN (1,2)")
+
+    def test_categorized_preview_freezes_four_templates_and_archives(self):
+        mapping=self.category_templates()
+        self.add_categories()
+        self.authorize_fixture()
+        review=self.activity.review_categories({'scope':{},'total':58,'start':'2026-12-07'})
+        self.assertFalse(review['gate'])
+        self.assertEqual(len(review['entries']),58)
+        self.assertEqual(review['batches'],2)
+        self.assertEqual(set(row['category'] for row in review['entries']),set(mapping))
+        self.assertEqual(len({row['to'] for row in review['entries']}),58)
+        self.assertEqual(review['categories'][-1]['allocated'],0)
+        self.assertEqual(review['skipped']['商家类型待核实'],1)
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.activity.draft(review['id'])['entries'],review['entries'])
+        self.assertEqual(self.activity.confirm(review['id'])['scheduled'],58)
+        self.assertTrue(self.activity.confirm(review['id'])['replayed'])
+        rows=self.dispatch()
+        self.assertEqual(sorted(Counter(row['plan_id'] for row in rows).values()),[18,40])
+        self.assertEqual(len({row['merchant'] for row in rows}),58)
+        self.assertLessEqual(max(Counter(stamp(row['due'],'Asia/Taipei')[:10] for row in rows).values()),20)
+        self.assertLessEqual(len({'1','2'} & {row['merchant'] for row in rows}),1)
+        for row in rows:
+            entry=json.loads(row['snapshot'])
+            tid,version,label=mapping[entry['outreach_category']]
+            self.assertEqual((entry['template_id'],entry['version']),(tid,version))
+            self.assertEqual(entry['body'],label)
+            self.assertIn('<p>'+label+'</p>',entry['html'])
+        self.activity.control(review['id'],'cancel')
+        self.assertEqual(self.activity.list()[0]['status'],'cancelled')
+
+    def test_two_activities_share_account_cap_and_confirmation_checks_gate(self):
+        self.category_templates()
+        for index in range(1,31):
+            self.add(index,state='WA' if index<=15 else 'OR',city='Omak' if index<=15 else 'Portland')
+        scope_wa={'scope':{'state':'WA'},'total':15,'start':'2026-12-07'}
+        blocked=self.activity.review_categories(scope_wa)
+        with self.assertRaises(ValueError):
+            self.activity.confirm(blocked['id'])
+        self.authorize_fixture()
+        self.activity.confirm(blocked['id'])
+        second=self.activity.review_categories({**scope_wa,'scope':{'state':'OR'}})
+        self.assertEqual(self.activity.confirm(second['id'])['scheduled'],15)
+        maximum=max(Counter(stamp(row['due'],'Asia/Taipei')[:10] for row in self.dispatch()).values())
+        self.assertEqual(maximum,20)
 
     def rules(self,**updates):
         return {**dict(scope={'industry':'book'},version=1,product='Fixture',total=60,daily=40,
@@ -97,7 +172,7 @@ class OutreachTests(unittest.TestCase):
         self.assertEqual(sorted(Counter(r['plan_id'] for r in rows).values()),[8,40])
         self.assertEqual(len({r['recipient'] for r in rows}),48)
         self.assertTrue(all(json.loads(r['snapshot'])['subject']=='Frozen' for r in rows))
-        self.assertEqual(sorted(Counter(stamp(r['due'],'Asia/Taipei')[:10] for r in rows).values()),[8,40])
+        self.assertEqual(sorted(Counter(stamp(r['due'],'Asia/Taipei')[:10] for r in rows).values()),[8,20,20])
         self.moment = rows[0]['due']
         with patch.object(template_qa,'deliver_smtp') as smtp:
             self.scheduler.tick()
@@ -155,8 +230,13 @@ class OutreachTests(unittest.TestCase):
         self.assertEqual(correspondence['messages'][0]['replies'][0]['body'],'Fixture reply')
         self.activity.followup(key,'1',1)
         self.assertEqual(self.activity.list()[0]['followup'],[])
+        with self.assertRaisesRegex(ValueError,'结果待核对'):
+            self.activity.control(key,'cancel')
+        self.assertEqual([r['status'] for r in self.dispatch()],['accepted','unknown','scheduled','scheduled'])
+        self.resolve_fixture_unknown(unknown)
         self.activity.control(key,'cancel')
-        self.assertEqual([r['status'] for r in self.dispatch()],['accepted','unknown','cancelled','cancelled'])
+        self.assertEqual(self.activity.list()[0]['status'],'stopped')
+        self.assertEqual([r['status'] for r in self.dispatch()],['accepted','accepted','cancelled','cancelled'])
 
     def test_optional_admission_and_missed_time(self):
         self.add(1)
@@ -198,7 +278,7 @@ class OutreachTests(unittest.TestCase):
     def test_local_business_time_spans_dst(self):
         rules=self.rules(start='2026-03-06',end='2026-03-10',daily=1,account_zone='America/New_York')
         clock=wall_time('2026-03-06T08:00','America/New_York','')
-        first,first_day=slot(rules,'America/New_York',clock,[],Counter())
-        second,_=slot(rules,'America/New_York',clock,[first],Counter({first_day:1}))
+        first,first_day,_=slot(rules,'America/New_York',clock,[],Counter(),Counter())
+        second,_,_=slot(rules,'America/New_York',clock,[first],Counter({first_day:1}),Counter())
         self.assertEqual(stamp(first,'America/New_York'),'2026-03-06T10:00:00-05:00')
         self.assertEqual(stamp(second,'America/New_York'),'2026-03-09T10:00:00-04:00')

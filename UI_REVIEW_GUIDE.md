@@ -12,7 +12,13 @@
 | 邮件模板 | `/` 的邮件模板页，`development/local_dashboard_v3_candidate/static/templates.js`。计划内图片预览也使用 `queue_ui/queue.js`。 | `development/local_dashboard_v3_candidate/server.py` 提供 `/api/templates`、`/api/template-save`、`/api/template-publish`、`/api/template-manage`、`/api/template-delete-impact`、`/api/template-delete` 和 `/api/template-asset`。`templates.py` 管理模板与版本，`templates.js` 和 `mail_preview.py` 渲染正文与图片。 |
 | 商家回复与跟进 | 商家详情中的「邮件往来」由 `queue_ui/queue.js` 的 `renderCorrespondence` 显示，活动面板读取回复和跟进汇总。 | 商家详情回读已保存往来，`POST /api/merchant-mail-refresh` 同步回执和回复。`merchant_correspondence.py` 与 `merchant_mail_schedule.py` 负责按原信回执关联、去重和归档。 |
 
-## 本次快照与正式运行的对应关系
+## 2026-12-07 正式版回读
+
+- 8794 上的 / 与 /workbench 共用客户开发计划和任务状态。计划列表、单封预览、实际取消结果和草稿删除由 queue_ui/queue.js 接入既有接口。
+- 本机保留线索由 static/local-retained.js 呈现城市筛选和列表内详情。模板页的顶部管理和编辑预览切换位于 static/index.html、static/templates.js 与 static/integration.css。
+- 正式接口回读的地图版本为 20261207-r2-map-safe-continuation-1，邮件调度版本为 r2-mail-schedule-3。正式回读仅使用读取操作，变更型操作使用隔离数据验收。
+
+## 早期源码审查快照与当时的正式运行
 
 2026-12-07（台北时间）在 8794 只读核对。监听 PID 45556 由当前 r2 目录的 `preview.py --merchant-mode` 启动，数据目录为同一项目内的 `app-data`。
 

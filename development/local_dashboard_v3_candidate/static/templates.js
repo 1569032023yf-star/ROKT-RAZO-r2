@@ -67,13 +67,45 @@ let currentTemplate=sessionStorage.getItem('rokt-open-template')||'';
 const assetCache = new Map();
 const examples = {merchant_name: 'Example Toy Store', contact_name: 'Alex', product_name: 'ROKT & RAZO'};
 const sample = s => s.replace(/\{\{\s*(merchant_name|contact_name|product_name)\s*\}\}/g, (_, key) => examples[key]);
+function selectTemplatePane(pane){
+  $('template-edit-pane').hidden=pane!=='edit';
+  $('template-preview-pane').hidden=pane!=='preview';
+  document.querySelectorAll('[data-template-pane]').forEach(button=>
+    button.setAttribute('aria-pressed',String(button.dataset.templatePane===pane)));
+  if(pane==='preview')templatePreview();
+}
+function templateHeading(data){
+  $('template-current-name').textContent=data.name||'我的模板';
+  const types=[...$('template-outreach-types').querySelectorAll('label')].filter(label=>
+    (data.types||[]).includes(label.querySelector('input').value)).map(label=>label.textContent.trim());
+  $('template-type-summary').textContent=types.length?'适用类型 · '+types.join('、'):'尚未配置适用类型';
+  const published=data.published;
+  $('template-summary').textContent=data.archived?'已归档':published?'已发布 · 第 '+(published.revision_number||published.version)+' 版':'未发布';
+}
+function templateCatalog(data){
+  const displayArchived=$('template-show-archived').checked;
+  $('template-catalog').replaceChildren(...data.catalog.filter(item=>displayArchived||!item.archived||item.template_id===data.template_id)
+    .map(item=>new Option(item.name+' · '+(item.archived?'已归档':item.published?'已发布':'未发布'),item.template_id)));
+  $('template-catalog').value=data.template_id;
+}
+$('template-show-archived').onchange=()=>{if(templateData?.catalog)templateCatalog(templateData);};
+$('template-edit').onclick=()=>{
+  selectTemplatePane('edit');
+  $('template-edit-pane').scrollIntoView({block:'start'});
+  $('template-subject').focus({preventScroll:true});
+};
+document.addEventListener('rokt-template-focus',event=>{
+  if(['template-html','template-text','template-subject'].includes(event.detail))selectTemplatePane('edit');
+});
 function templateControls() {
   const locked = !templateLoaded || templateLoading || templateSaving || templateUploading;
   const version = Number($('template-versions').value);
   const archived=templateData?.archived===true;
-  for(const id of ['template-catalog','template-name','template-create','template-copy','template-rename','template-archive'])
+  for(const id of ['template-catalog','template-name','template-create','template-copy','template-rename','template-archive','template-types','template-remove'])
     $(id).disabled=locked;
   $('template-copy').disabled=locked||!version;
+  $('template-edit').disabled=locked||archived;
+  $('template-show-archived').disabled=locked;
   for (const id of ['template-save', 'template-versions', 'template-upload', 'template-replace-upload', 'template-subject', 'template-html', 'template-text']) $(id).disabled = locked;
   $('template-sample').disabled = locked || !templateData?.versions.length;
   const isPublished = version === templateData?.published?.version;
@@ -92,7 +124,7 @@ function templateMessage(message, error=false) {
   if(error&&window.roktFeedback){
     window.roktFeedback.show($('template-message'),[{message}],[],()=>{
       if(/模板名称|同名/.test(message))return {run:()=>window.roktFeedback.focus($('template-name')),label:'去修改名称'};
-      if(/发布失败|正文|图片/.test(message))return {run:()=>window.roktFeedback.focus($('template-html')),label:'检查模板正文'};
+      if(/发布失败|正文|图片/.test(message))return {run:()=>{selectTemplatePane('edit');window.roktFeedback.focus($('template-html'));},label:'检查模板正文'};
       return null;
     },{focus:false});
   }
@@ -113,10 +145,10 @@ async function templateLoad() {
       currentTemplate=data.template_id;
       sessionStorage.setItem('rokt-open-template',currentTemplate);
       $('template-manager').hidden=false;
-      $('template-catalog').replaceChildren(...data.catalog.map(t=>new Option(t.name+' · '+
-        (t.archived?'已归档':t.published?'已发布':'未发布'),t.template_id)));
-      $('template-catalog').value=data.template_id;
+      templateCatalog(data);
       $('template-name').value=data.name;
+      templateHeading(data);
+      $('template-outreach-types').querySelectorAll('input').forEach(input=>{input.checked=(data.types||[]).includes(input.value);});
       $('template-archive').textContent=data.archived?'恢复模板':'归档模板';
     }
     templateData = data;
@@ -241,6 +273,8 @@ function templateImageAction(action, item) {
 }
 document.addEventListener('click', e => {
   if (e.target.closest('[data-view="templates"]') && !templateLoaded) templateLoad();
+  const pane=e.target.closest('[data-template-pane]');
+  if(pane)selectTemplatePane(pane.dataset.templatePane);
   const variable = e.target.closest('[data-template-var]');
   if (variable) insertAt(templateTarget, '{{' + variable.dataset.templateVar + '}}');
   const size = e.target.closest('[data-preview-size]');
@@ -275,15 +309,25 @@ $('template-catalog').onchange=async e=>{
 };
 async function changeTemplate(action){
   if(templateSaving||templateLoading)return;
-  if(!['rename','restore'].includes(action)&&templateDirty()&&!confirm('此操作会替换当前未保存的正文，继续吗？'))return;
+  if(!['rename','restore','types'].includes(action)&&templateDirty()&&!confirm('此操作会替换当前未保存的正文，继续吗？'))return;
   if(action==='archive'&&!confirm('归档后，新计划不会再使用此模板。已保存的邮件和定时计划保留。继续吗？'))return;
+  let name=$('template-name').value.trim();
+  if((action==='create'||action==='copy')&&(!name||name===templateData.name)){
+    const suggestion=action==='copy'?templateData.name.slice(0,74)+' 副本':'';
+    name=(window.prompt('请输入新模板的名称',suggestion)||'').trim();
+    if(!name)return;
+  }
   const fields=Object.fromEntries(['subject','html','text'].map(key=>[key,$('template-'+key).value]));
   templateSaving=true;templateControls();
   try{
     const result=await post('/api/template-manage',{action,template_id:currentTemplate,
-      name:$('template-name').value,version:Number($('template-versions').value)});
-    if(action==='rename'){
-      templateData.name=result.name;
+      name,version:Number($('template-versions').value),
+      ...(['create','types'].includes(action)?{types:[...$('template-outreach-types').querySelectorAll('input:checked')].map(input=>input.value)}:{})});
+    if(action==='rename'||action==='types'){
+      templateData.name=result.name;templateData.types=result.types;
+      const listed=templateData.catalog.find(item=>item.template_id===currentTemplate);
+      if(listed)listed.name=result.name;
+      templateHeading(templateData);
       const option=$('template-catalog').selectedOptions[0];
       option.textContent=result.name+' · '+(result.archived?'已归档':result.published?'已发布':'未发布');
       for(const key of Object.keys(fields))$('template-'+key).value=fields[key];
@@ -292,12 +336,29 @@ async function changeTemplate(action){
       await templateLoad();
     }
     document.dispatchEvent(new Event('rokt-template-catalog'));
-    templateMessage(result.name+' · '+({create:'已新建',copy:'已复制为独立草稿',rename:'已重命名',archive:'已归档',restore:'已恢复'}[action]));
+    templateMessage(result.name+' · '+({create:'已新建',copy:'已复制为独立草稿',rename:'已重命名',archive:'已归档',restore:'已恢复',types:'适用类型已保存'}[action]));
   }catch(error){templateMessage(error.message,true);}
   finally{templateSaving=false;templateControls();}
 }
-for(const action of ['create','copy','rename'])$('template-'+action).onclick=()=>changeTemplate(action);
+for(const action of ['create','copy','rename','types'])$('template-'+action).onclick=()=>changeTemplate(action);
 $('template-archive').onclick=()=>changeTemplate(templateData.archived?'restore':'archive');
+$('template-remove').onclick=async()=>{
+  if(!templateData||templateSaving||templateLoading)return;
+  const id=templateData.template_id;
+  templateSaving=true;templateControls();
+  try{
+    const impact=await api('/api/template-remove-impact?id='+encodeURIComponent(id));
+    const counts=impact.versions+' 个版本，'+impact.published+' 次发布，'+impact.plans+' 份计划，'+impact.activities+
+      ' 个活动，'+impact.scheduled+' 条定时记录，'+impact.sent+' 条发送记录，'+impact.tests+' 条测试记录。';
+    if(!impact.allowed){templateMessage('无法删除此模板。'+counts+' 可以归档。',true);return;}
+    if(!confirm('删除「'+templateData.name+'」？'+counts+' 共保留 '+impact.images_retained+' 个图片资源。'))return;
+    await post('/api/template-remove',{template_id:id,confirmed:true});
+    currentTemplate='';sessionStorage.removeItem('rokt-open-template');
+    await templateLoad();document.dispatchEvent(new Event('rokt-template-catalog'));
+    templateMessage('未使用的模板已删除。');
+  }catch(error){templateMessage(error.message,true);}
+  finally{templateSaving=false;templateControls();}
+};
 $('template-publish').onclick = async () => {
   const version = Number($('template-versions').value);
   if (!version || !confirm(`发布已保存的版本 ${version}？编辑区中尚未保存的更改不会发布。`)) return;
@@ -306,6 +367,9 @@ $('template-publish').onclick = async () => {
   try {
     const receipt = await post('/api/template-publish', {version,expected:templateData.published?.version ?? null});
     templateData.published = receipt;
+    const listed=templateData.catalog?.find(item=>item.template_id===currentTemplate);
+    if(listed)listed.published=receipt;
+    if(templateData.catalog)templateHeading(templateData);
     window.dispatchEvent(new Event('rokt-template-published'));
     $('template-publication').textContent = '此模板已有发布版本';
     if(templateData.catalog)$('template-catalog').selectedOptions[0].textContent=templateData.name+' · 已发布';

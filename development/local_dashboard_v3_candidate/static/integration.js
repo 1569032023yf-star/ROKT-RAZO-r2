@@ -1,16 +1,18 @@
 'use strict';
-const toolTitles={collection:'批量城市采集',merchants:'商家管理',plans:'邮件计划预览'};
+const toolTitles={collection:'批量城市采集',merchants:'商家管理',plans:'客户开发'};
 function sourceDisplay(workspace){
   $('connection').hidden=workspace;
   $('freshness').hidden=workspace;
   $('notice').hidden=workspace;
   $('mac-data-status').hidden=false;
+  environment.hidden=false;
 }
 function markTool(tool){
   sourceDisplay(true);
+  environment.hidden=tool==='plans';
   document.querySelectorAll('.nav').forEach(button=>button.classList.toggle('active',button.dataset.tool===tool));
   $('page-title').textContent=toolTitles[tool];
-  document.querySelector('.subtitle').textContent={collection:'一次安排多个城市，运行状态请查看进度。',merchants:'按城市整理商家资料，补充联系方式并记录跟进。',plans:'使用原有模板，核对收件地址和邮件正文。'}[tool];
+  document.querySelector('.subtitle').textContent={collection:'一次安排多个城市，运行状态请查看进度。',merchants:'按城市整理商家资料，补充联系方式并记录跟进。',plans:'按商家类型匹配话术，一次核对整轮联系。'}[tool];
 }
 function openWorkbench(tool){
   view('workbench');
@@ -41,6 +43,12 @@ const environment=document.createElement('div');
 environment.className='environment-note';
 environment.textContent='本机数据 · 商家、队列和运行记录来自本机采集库；Windows 执行器桥接与历史文件的状态分别显示。';
 document.querySelector('header').after(environment);
+const outreachHelp=document.querySelector('#wb-view-plans .outreach-help');
+if(outreachHelp){
+  const context=document.createElement('p');
+  context.textContent=environment.textContent;
+  outreachHelp.append(context);
+}
 const overview=$('view-overview'), advanced=document.createElement('details');
 advanced.className='panel';
 advanced.innerHTML='<summary>高级记录</summary><p class="hint">旧版桥接与调度的历史资料。当前 r2 进度请看上面的卡片。</p>';
@@ -112,38 +120,42 @@ async function showMapBlock(run){
   const issue=$('overview-map-issue'), skip=$('overview-map-skip');
   issue.hidden=!run;
   if(!run){currentBlock='';skip.hidden=true;return;}
-  if(currentBlock===run.id && Date.now()-statusRead<15000)return;
-  if(currentBlock!==run.id){
+  const receiptKey=run.id+':'+run.status, skipped=run.status==='skipped';
+  if(currentBlock===receiptKey && Date.now()-statusRead<15000)return;
+  if(currentBlock!==receiptKey){
     skip.hidden=true;
     if(sessionStorage.getItem('rokt-overview-'+issue.id)===null)issue.open=true;
   }
-  currentBlock=run.id;statusRead=Date.now();
-  $('overview-map-issue-title').textContent=run.city+' 异常 · 已保存 '+nfmt(run.count)+' 条';
+  currentBlock=receiptKey;statusRead=Date.now();
+  $('overview-map-issue-title').textContent=run.city+(skipped?' 执行中断、已跳过':' 异常')+' · 已保存 '+nfmt(run.count)+' 条';
   $('overview-map-raw').textContent=run.id+' · '+(run.error||'暂无错误详情');
   try{
     const detail=await api('/api/maps-run/'+encodeURIComponent(run.id));
-    if(currentBlock!==run.id)return;
-    const partial=detail.partial_skip;
-    $('overview-map-issue-reason').textContent=partial?.http_status===429?'地图来源要求验证，已停止读取。':'本城采集未正常结束。';
+    if(currentBlock!==receiptKey)return;
+    const partial=skipped?detail.partial_skip_receipt:detail.partial_skip;
+    const reasons={platform_restriction:'Google Maps 要求验证或限制访问。',network_error:'地图页面超时或网络连接中断。',
+      incomplete_details:'部分商家资料没有完整返回。',runtime_unavailable:'本机地图采集组件未能运行。',
+      source_conflict:'部分地图来源编号有冲突，原始证据已保留。'};
+    $('overview-map-issue-reason').textContent=reasons[partial?.kind]||(partial?.http_status===429?'地图来源要求验证，已停止读取。':'本城采集未正常结束。');
     const gaps=partial?.gaps?.length?partial.gaps:detail.categories.filter(x=>!x.request_confirmed).map(x=>({category:x.query_family,reason:'请求结果未完整确认'}));
     const labels={'toy store':'玩具店','book store':'书店','gift shop':'礼品店'};
-    $('overview-map-gaps').replaceChildren(...gaps.map(x=>{
-      const row=document.createElement('li');row.textContent=(labels[x.category]||x.category)+' · '+x.reason;return row;
+    $('overview-map-gaps').replaceChildren(...[...gaps,...(partial?.unfinished_merchants||[])].map(x=>{
+      const row=document.createElement('li');row.textContent=[labels[x.category]||x.category,x.merchant,x.reason].filter(Boolean).join(' · ');return row;
     }));
-    $('overview-map-safety').textContent=(partial?.in_flight===false?'没有在途地图请求。':partial?.in_flight?'仍有请求在处理。':'在途请求状态尚未核实。')+
-      (partial?.reason||detail.recovery?.reason||'请先核查原回执。');
-    skip.hidden=!partial?.allowed;
+    $('overview-map-safety').textContent=skipped?'部分结果已保留，原中断回执仍可查阅。':
+      (partial?.in_flight===false?'没有在途地图请求。':partial?.in_flight?'仍有请求在处理。':'在途请求状态尚未核实。')+
+        (partial?.reason||detail.recovery?.reason||'请先核查原回执。');
+    skip.hidden=skipped||!(partial?.allowed||run.skip_allowed);
     skip.onclick=async()=>{
-      if(mapBusy||!confirm('保留 '+partial.saved_count+' 条记录并跳过 '+run.city+'？地图队列会继续保持暂停。'))return;
+      if(mapBusy||!confirm('保留 '+(partial?.allowed?partial.saved_count:run.count)+' 条记录并跳过 '+run.city+'？地图队列会继续保持暂停。'))return;
       mapBusy=true;skip.disabled=true;
       try{
         await window.roktWorkbench.mapAction('/api/maps-skip-conflict',run.id);
-        $('overview-map-stage').textContent=run.city+' 已跳过，已保存的资料保留。';
       }catch(error){window.roktFeedback.show($('overview-map-feedback'),[{message:error.message}]);}
       finally{mapBusy=false;skip.disabled=false;}
     };
   }catch{
-    if(currentBlock===run.id){
+    if(currentBlock===receiptKey){
       skip.hidden=true;
       $('overview-map-safety').textContent='暂时无法核对最新回执。请刷新后再决定。';
     }
@@ -160,7 +172,7 @@ document.addEventListener('rokt-queue-updated',event=>{
   $('overview-map-scope').textContent='当前批次 '+nfmt(sum(batchRuns))+' 条 · 累计按各批保存记录计，可能重复。';
   const blockedRun=blocked?maps.find(run=>run.id===head.id):null;
   const verification=blockedRun&&/429|VERIFICATION_REQUIRED|验证/i.test(blockedRun.error||'');
-  $('mac-queue-status').textContent=blocked?(paused?'系统异常暂停':'采集异常阻塞'):batch?.closed?'本批已结束':
+  $('mac-queue-status').textContent=paused&&pauseReason==='user'?'用户主动暂停':blocked?(paused?'系统异常暂停':'采集异常阻塞'):batch?.closed?'本批已结束':
     paused?(pauseReason==='user'?'用户主动暂停':'等待用户确认'):active?'正常运行':'等待任务';
   const notice=$('overview-map-explanation');
   notice.hidden=!(blocked||paused&&!batch?.closed);
@@ -172,8 +184,8 @@ document.addEventListener('rokt-queue-updated',event=>{
   const bar=$('overview-map-bar');
   bar.hidden=!total;if(total){bar.max=total;bar.value=counts.finished;}
   $('overview-map-counts').innerHTML=counts
-    ?kv('执行中',nfmt(counts.running))+kv('本批排队城市',nfmt(counts.queued))+kv('异常',nfmt(counts.blocked))+
-      kv('已跳过',nfmt(counts.skipped))+kv('本批已保存商家记录',nfmt(sum(batchRuns))):'暂无地图批次回执。';
+    ?kv('正常完成',nfmt(counts.finished))+kv('异常已保留',nfmt(counts.skipped))+kv('等待采集',nfmt(counts.queued))+
+      kv('执行中',nfmt(counts.running))+kv('异常待处理',nfmt(counts.blocked))+kv('本批已保存商家记录',nfmt(sum(batchRuns))):'暂无地图批次回执。';
   $('overview-map-stage').textContent=active?'当前城市 '+active.city+' · '+(mapPhases[active.phase]||'正在处理'):
     head?(blocked?'阻塞城市 ':'下一座 ')+head.city:'当前没有执行中的城市。';
   const batchClock=batchRuns.map(run=>run.updated_at||run.finished_at).filter(Boolean).sort().at(-1);
@@ -195,7 +207,9 @@ document.addEventListener('rokt-queue-updated',event=>{
     try{await window.roktWorkbench.controlMaps('resume');}
     catch(error){window.roktFeedback.error(resume,error);}
   };
-  showMapBlock(blockedRun);
+  const lastSkipped=batchRuns.filter(run=>run.status==='skipped')
+    .sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')))[0];
+  showMapBlock(blockedRun||lastSkipped);
 });
 let overviewMailReadAt='';
 document.addEventListener('rokt-mail-state',({detail:{status,counts}})=>{
@@ -277,9 +291,10 @@ setInterval(refreshOverviewReview,15000);
 
 const workspaceEntry=location.hash.slice(1);
 if(toolTitles[workspaceEntry])openWorkbench(workspaceEntry);
-if(['template-html','template-publish'].includes(workspaceEntry)){
+if(['templates','template-catalog','template-html','template-publish'].includes(workspaceEntry)){
   document.querySelector('.nav[data-view="templates"]').click();
-  window.roktFeedback.focus($(workspaceEntry));
+  const target=$(workspaceEntry);
+  if(target)window.roktFeedback.focus(target);
 }
 const returnToPlan=document.createElement('button');
 returnToPlan.type='button';returnToPlan.className='secondary';returnToPlan.textContent='返回原邮件计划';

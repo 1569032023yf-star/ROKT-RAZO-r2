@@ -356,6 +356,9 @@ def handler(app):
                 elif parsed.path == '/api/template-delete-impact':
                     with closing(sqlite3.connect(app.db.resolve().as_uri()+'?mode=ro',uri=True)) as db:
                         result=templates.delete_impact(app.store,int(one('version')),db)
+                elif parsed.path == '/api/template-remove-impact':
+                    with closing(sqlite3.connect(app.db.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+                        result=templates.template_delete_impact(app.store,one('id'),db)
                 elif parsed.path == '/api/template-asset':
                     result = templates.asset(app.store, one('id'))
                 elif parsed.path == '/api/template-sample':
@@ -400,13 +403,14 @@ def handler(app):
                         result=templates.manage(app.store,value)
                     except ValueError as error:
                         return self.send(400,{'error':str(error)})
-                elif self.path == '/api/template-delete':
+                elif self.path in ('/api/template-delete','/api/template-remove'):
                     try:
                         if not app.db.is_file():
                             raise ValueError('无法核对邮件记录，暂不能删除。')
                         with closing(sqlite3.connect(app.db,timeout=10)) as db, db:
                             db.execute('BEGIN IMMEDIATE')
-                            result = templates.delete_version(app.store, value,db)
+                            remove=templates.delete_template if self.path=='/api/template-remove' else templates.delete_version
+                            result=remove(app.store,value,db)
                     except ValueError as error:
                         return self.send(400, {'error':str(error)})
                 elif self.path == '/api/template-qa-send':

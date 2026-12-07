@@ -50,6 +50,8 @@ def source_capture(city="Bellevue", *, results=None, status="ok", terminal_evide
         "coverage": "limited_sample" if status == "partial" else "confirmed_query_results",
         "errors": [error] if error else [],
         "request_count": 1,
+        "requested_families": list(RETAIL_QUERY_FAMILIES),
+        "executed_family_count": len(queries),
     }
 
 
@@ -194,12 +196,14 @@ class MapsWorkflowAcceptance(unittest.TestCase):
         def collect(city,state,*,run_id,observe):
             calls.append(city)
             capture=source_capture(city,results=[],terminal_evidence='no_results')
-            for query in capture['queries']:
+            for query, run in zip(capture['queries'],capture['query_runs']):
+                run['browser_stopped']=True
+                observe({**query,'phase':'maps_query_started'})
                 observe({**query,'phase':'maps_query_finished'})
             return capture
         workflow=self.workflow(collect)
         run_id=str(uuid4())
-        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']])
+        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']],safe_skip=True)
         with patch.object(workflow,'_check_contacts',side_effect=RuntimeError('isolated finalizer failure')):
             self.assertTrue(workflow.process_one())
         row=self.state(workflow,run_id)
@@ -209,6 +213,122 @@ class MapsWorkflowAcceptance(unittest.TestCase):
         self.assertTrue(workflow.process_one())
         self.assertEqual(calls,['Bellevue','Redmond'])
         self.assertTrue(workflow.pause_file.exists())
+
+    def interrupted_detail(self, city, observe, *, stopped=True, limited=False):
+        merchant=map_merchant(city)
+        merchant['raw_payload']['detail_status']='access_blocked' if limited else 'network_error'
+        capture=source_capture(city,results=[merchant],
+                               status='access_blocked' if limited else 'network_error',
+                               terminal_evidence='unconfirmed',error='fixture detail interrupted')
+        capture['queries']=capture['queries'][:1]
+        capture['query_runs']=capture['query_runs'][:1]
+        capture['requested_families']=['toy store','book store','gift shop']
+        capture['executed_family_count']=1
+        query=capture['queries'][0]
+        run=capture['query_runs'][0]
+        run['browser_stopped']=stopped
+        run['raw_observations']=[{'business_name':merchant['business_name'],
+                                  'detail_status':merchant['raw_payload']['detail_status'],
+                                  'detail_navigation':{'http_status':429} if limited else {}}]
+        observe({**query,'phase':'maps_query_started'})
+        observe({**query,'phase':'maps_query_finished'})
+        return capture
+
+    def test_safe_skip_preserves_unknown_category_and_only_claims_next_city(self):
+        calls=[]
+        def collect(city,state,*,run_id,observe):
+            calls.append(city)
+            if city=='Bellevue':
+                return self.interrupted_detail(city,observe)
+            return source_capture(city,results=[],terminal_evidence='no_results')
+        workflow=self.workflow(collect)
+        run_id=str(uuid4())
+        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']],safe_skip=True)
+        self.assertTrue(workflow.process_one())
+        detail=workflow.run_receipts(run_id)
+        self.assertEqual(self.state(workflow,run_id)['status'],'skipped')
+        self.assertEqual(detail['partial_skip_receipt']['saved_count'],1)
+        self.assertEqual(len(detail['partial_skip_receipt']['gaps']),3)
+        self.assertEqual(len(detail['partial_skip_receipt']['unfinished_merchants']),1)
+        self.assertEqual([r['status'] for r in detail['receipts']],['failed'])
+        self.assertEqual(workflow.queue_head()['city'],'Redmond')
+        self.assertTrue(workflow.process_one())
+        self.assertEqual(calls,['Bellevue','Redmond'])
+        self.assertTrue(workflow.pause_file.exists())
+
+    def test_manual_pause_survives_safe_skip_and_restart(self):
+        calls=[]
+        def collect(city,state,*,run_id,observe):
+            calls.append(city)
+            if city=='Bellevue':
+                workflow.pause_queue()
+                return self.interrupted_detail(city,observe)
+            return source_capture(city,results=[],terminal_evidence='no_results')
+        workflow=self.workflow(collect)
+        run_id=str(uuid4())
+        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']],safe_skip=True)
+        workflow.process_one()
+        self.assertEqual(self.state(workflow,run_id)['status'],'failed')
+        self.assertEqual(workflow.pause_reason(),'user')
+        workflow.skip_saved_conflict(run_id)
+        restarted=self.workflow(collect)
+        self.assertEqual(restarted.pause_reason(),'user')
+        self.assertFalse(restarted.process_one())
+        restarted.resume_queue()
+        self.assertTrue(restarted.process_one())
+        self.assertEqual(calls,['Bellevue','Redmond'])
+
+    def assert_opted_in_batch_stays_paused(self, *, stopped, limited, expected):
+        calls=[]
+        def collect(city,state,*,run_id,observe):
+            calls.append(city)
+            return self.interrupted_detail(city,observe,stopped=stopped,limited=limited)
+        workflow=self.workflow(collect)
+        run_id=str(uuid4())
+        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']],safe_skip=True)
+        self.assertTrue(workflow.process_one())
+        proof=workflow.run_receipts(run_id)['partial_skip']
+        self.assertEqual(proof['kind'],expected)
+        self.assertFalse(proof['allowed'])
+        self.assertFalse(proof['auto_allowed'])
+        self.assertEqual(workflow.pause_reason(),'failure')
+        with self.assertRaises(ValueError):
+            workflow.skip_saved_conflict(run_id)
+        self.assertFalse(workflow.process_one())
+        self.assertEqual(calls,['Bellevue'])
+
+    def test_opted_in_batch_stays_paused_for_platform_limit(self):
+        self.assert_opted_in_batch_stays_paused(stopped=True,limited=True,expected='platform_restriction')
+
+    def test_opted_in_batch_stays_paused_when_request_exit_is_unknown(self):
+        self.assert_opted_in_batch_stays_paused(stopped=False,limited=False,expected='network_error')
+
+    def test_source_conflict_is_isolated_with_both_original_observations(self):
+        def collect(city,state,*,run_id,observe):
+            first=map_merchant(city,key='source-first')
+            second=map_merchant(city,key='source-second')
+            first['place_id']=second['place_id']='fixture-shared-id'
+            first['raw_payload']['detail_status']='parse_incomplete'
+            capture=source_capture(city,results=[first,second])
+            for query,run in zip(capture['queries'],capture['query_runs']):
+                run['browser_stopped']=True
+                observe({**query,'phase':'maps_query_started'})
+                observe({**query,'phase':'maps_query_finished'})
+            return capture
+        workflow=self.workflow(collect)
+        run_id=str(uuid4())
+        workflow.submit_batch(run_id,[self.cities['Bellevue'],self.cities['Redmond']],safe_skip=True)
+        with patch.object(workflow,'_check_contacts',side_effect=RuntimeError('isolated conflict finalizer')):
+            self.assertTrue(workflow.process_one())
+        proof=workflow.run_receipts(run_id)['partial_skip_receipt']
+        self.assertEqual(proof['kind'],'source_conflict')
+        self.assertEqual(proof['source_conflicts'],1)
+        self.assertEqual(proof['saved_count'],1)
+        with closing(self.database()) as db:
+            member=json.loads(db.execute('SELECT result_json FROM dashboard_map_members WHERE run_id=?',(run_id,)).fetchone()[0])
+            conflict=json.loads(db.execute('SELECT result_json FROM dashboard_map_conflicts WHERE run_id=?',(run_id,)).fetchone()[0])
+        self.assertEqual({member['provider_result_id'],conflict['provider_result_id']},{'source-first','source-second'})
+        self.assertEqual(workflow.queue_head()['city'],'Redmond')
 
     def test_user_pause_survives_same_batch_completion(self):
         workflow=self.workflow(lambda city,state,**kw:source_capture(city))

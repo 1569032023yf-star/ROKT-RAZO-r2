@@ -22,7 +22,7 @@ from discovery.normalizer import normalize_address, normalize_business_name, nor
 SOURCE='browser_maps'
 FINISH_REASON='map_round_saved_contacts_checked'
 COVERAGE='公开地图有界检索：玩具店、书店、礼品店，每类最多前 5 家，去重后保存；本轮结束不代表全城搜尽。'
-UPDATE_VERSION='20261202-r2-batch-reconciliation-3'
+UPDATE_VERSION='20261207-r2-map-safe-continuation-1'
 BATCH_FINISHED='本批已结束，等待选择下一批。\n'
 STARTUP_PAUSE='地图队列已暂停；后续城市需明确授权后再恢复。\n'
 TERMINAL_CONTACT_STATES={'complete','no_public_email','identity_review','not_found',
@@ -126,11 +126,13 @@ class MapsWorkflow:
         batches={}
         for batch in db.execute('SELECT request_id,selection FROM dashboard_map_batches'):
             try:
-                selected=json.loads(batch['selection'])['place_ids']
+                selection=json.loads(batch['selection'])
+                selected=selection['place_ids']
                 identifier=uuid.UUID(batch['request_id'])
                 for index,place in enumerate(selected):
                     key=batch['request_id'] if index==0 else str(uuid.uuid5(identifier,place))
-                    batches[key]={'id':batch['request_id'],'position':index+1,'total':len(selected)}
+                    batches[key]={'id':batch['request_id'],'position':index+1,'total':len(selected),
+                                  'safe_skip':selection.get('safe_skip') is True}
             except (ValueError,KeyError,TypeError):
                 continue
         return batches
@@ -144,7 +146,7 @@ class MapsWorkflow:
         if not batch or not next_batch or next_batch['id']!=batch['id']:
             self.pause_file.write_text(BATCH_FINISHED,encoding='utf-8')
 
-    def submit_batch(self,request_id,place_ids,limit_per_query=None):
+    def submit_batch(self,request_id,place_ids,limit_per_query=None,*,safe_skip=False):
         if not isinstance(request_id,str) or str(uuid.UUID(request_id))!=request_id:
             raise ValueError('请求编号无效')
         if not isinstance(place_ids,list) or not place_ids or len(place_ids)>100 or any(not isinstance(p,str) for p in place_ids) or len(set(place_ids))!=len(place_ids):
@@ -154,7 +156,10 @@ class MapsWorkflow:
         if type(limit) is not int or not 1<=limit<=20:raise ValueError('每类地图采集数量须为 1–20 的整数')
         if any(p['state']!='WA' for p in selected):
             raise ValueError('当前地图采集先开放华盛顿州城市')
-        selection=json.dumps({'place_ids':place_ids,'limit_per_query':limit})
+        if type(safe_skip) is not bool:raise ValueError('请选择是否允许本批安全跳过')
+        options={'place_ids':place_ids,'limit_per_query':limit}
+        if safe_skip:options['safe_skip']=True
+        selection=json.dumps(options)
         with closing(self._db()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             previous=db.execute('SELECT selection FROM dashboard_map_batches WHERE request_id=?',(request_id,)).fetchone()
@@ -237,7 +242,7 @@ class MapsWorkflow:
                 continue
             key=existing['id'] if existing else service._upsert_result(task['city_id'],raw.get('query_family') or item.primary_type or 'maps',item)[0]
             expected=places.unambiguous(task['place'])
-            if metadata.get('detail_status')=='parse_incomplete':
+            if metadata.get('detail_status') in ('parse_incomplete','network_error','access_blocked'):
                 status='location_review'
             elif item.city.casefold()!=expected['name'].casefold() or item.state.upper()!=expected['state']:
                 status='outside_active_city' if item.city and item.state else 'location_review'
@@ -441,14 +446,29 @@ class MapsWorkflow:
             reason=str(exc)[:1000]
             closed=db.execute("""UPDATE job_runs SET status='failed',finished_at=CURRENT_TIMESTAMP,error=?
                 WHERE run_id=? AND stage='inventory_maps' AND status='running'""",(reason,run_id)).rowcount
-            task=db.execute('SELECT * FROM dashboard_map_tasks WHERE id=?',(run_id,)).fetchone()
-            if closed==1 and task and task['phase'] in ('saving_results','contact_checks') and self._can_set_aside(db,task):
-                self._set_aside(db,run_id,reason,'reconciled_failure_without_replay')
-                self._pause_at_batch_boundary(db,run_id)
-                return
+            db.execute("UPDATE dashboard_map_tasks SET status='failed',error=?,updated_at=? WHERE id=?",(reason,now(),run_id))
+            batch=self._batches(db).get(run_id)
+            if closed==1 and batch and batch['safe_skip'] and not self.pause_file.exists():
+                task=db.execute('SELECT * FROM dashboard_map_tasks WHERE id=?',(run_id,)).fetchone()
+                if self._auto_set_aside(db,task,finishing_here=True):return
             if not self.pause_file.exists():
                 self.pause_file.write_text('本批遇到异常，等待用户处理。\n',encoding='utf-8')
-            db.execute("UPDATE dashboard_map_tasks SET status='failed',error=?,updated_at=? WHERE id=?",(reason,now(),run_id))
+
+    def _auto_set_aside(self,db,task,*,finishing_here=False):
+        if not task or task['phase'] not in ('saving_results','contact_checks'):
+            return False
+        try:
+            proof=self._partial_skip(db,task,json.loads(task['collector_json']),
+                                     *self._isolation_receipts(db,task['id']),finishing_here=finishing_here)
+        except (KeyError,TypeError,ValueError,RuntimeError,sqlite3.Error):
+            return False
+        if not proof['auto_allowed']:
+            return False
+        self._set_aside(db,task['id'],task['error'],'batch_approved_safe_skip',proof)
+        if not finishing_here:
+            self.pause_file.unlink(missing_ok=True)
+        self._pause_at_batch_boundary(db,task['id'])
+        return True
 
     @staticmethod
     def _set_aside(db,run_id,reason,action,proof=None):
@@ -477,9 +497,15 @@ class MapsWorkflow:
             finished={row[0] for row in db.execute("""SELECT json_extract(event_json,'$.snapshot_id')
                 FROM dashboard_map_events WHERE run_id=? AND json_extract(event_json,'$.phase')='maps_query_finished'""",(task['id'],))}
             if any(outcome['snapshot_id'] not in finished for outcome in outcomes):return False
-            expected={r['merchant_id'] for r in members if r['validation_status'] not in ('outside_active_city','location_review','rejected')}
-            if not expected:return task['contact_job'] in (None,'')
-            if not task['contact_job']:return False
+            return self._contacts_accounted_for(task,members)
+        except (KeyError,ValueError,RuntimeError,sqlite3.Error):
+            return False
+
+    def _contacts_accounted_for(self,task,members):
+        expected={r['merchant_id'] for r in members if r['validation_status'] not in ('outside_active_city','location_review','rejected')}
+        if not task['contact_job']:
+            return not expected
+        try:
             snapshot=self.enrichment.snapshot(task['contact_job'])
             items=snapshot['items']
             return (len(items)==snapshot['total']==len(expected) and {i['merchant_id'] for i in items}==expected
@@ -487,37 +513,67 @@ class MapsWorkflow:
         except (KeyError,ValueError,RuntimeError,sqlite3.Error):
             return False
 
-    def _partial_skip(self,db,task,capture,events,receipts):
-        """Only a stopped browser verification run with reconciled partial results."""
-        proof={'allowed':False,'gaps':[],'saved_count':0,'in_flight':None,
+    @staticmethod
+    def _isolation_receipts(db,run_id):
+        events=[json.loads(row[0]) for row in db.execute(
+            'SELECT event_json FROM dashboard_map_events WHERE run_id=? ORDER BY id',(run_id,))]
+        receipts=db.execute("SELECT status,error,finished_at FROM job_runs WHERE stage='inventory_maps' AND (run_id=? OR run_id GLOB ?)",
+                            (run_id,run_id+':failed:*')).fetchall()
+        return events,receipts
+
+    def _partial_skip(self,db,task,capture,events,receipts,*,finishing_here=False):
+        """Separate a stopped request from a complete result, before accepting any partial save."""
+        proof={'allowed':False,'auto_allowed':False,'kind':'unknown','gaps':[],'unfinished_merchants':[],
+               'saved_count':0,'in_flight':None,
                'reason':'暂未核实原请求和部分保存结果。'}
         runs=capture.get('query_runs',[])
-        if capture.get('status')!='access_blocked' or not runs:
-            return proof
-        last=runs[-1]
-        if not any(row.get('detail_navigation',{}).get('http_status')==429
-                   and row.get('detail_error')=='VERIFICATION_REQUIRED'
-                   for row in last.get('raw_observations',[])):
+        if not runs:
             return proof
         queries=capture.get('queries',[])
         planned=capture.get('requested_families',[])
         observed=[q.get('query_family') for q in queries]
-        proof.update(gaps=[{'category':q.get('query_family'),'reason':'地图验证中断'}
-                           for q in queries if q.get('terminal_evidence')=='unconfirmed']+
-                          [{'category':name,'reason':'尚未开始'} for name in planned[len(queries):]],
-                     http_status=429)
-        active=bool(self.active_request_id or db.execute(
+        observations=[(r,row) for r in runs for row in r.get('raw_observations',[])]
+        platform=(capture.get('status')=='access_blocked' or any(
+            r.get('status')=='access_blocked' or r.get('navigation',{}).get('http_status') in (403,429) for r in runs) or any(
+            row.get('detail_status')=='access_blocked' or row.get('detail_navigation',{}).get('http_status') in (403,429)
+            for _,row in observations))
+        legacy_verification=any(row.get('detail_navigation',{}).get('http_status')==429
+                                and row.get('detail_error')=='VERIFICATION_REQUIRED' for _,row in observations)
+        if platform:
+            kind='platform_restriction'
+            if legacy_verification:proof['http_status']=429
+        else:
+            kind={'network_error':'network_error','partial':'incomplete_details',
+                  'dependency_unavailable':'runtime_unavailable'}.get(capture.get('status'),'unknown')
+        unconfirmed=[]
+        for query,run in zip(queries,runs):
+            try:
+                self._validate_capture({'status':query.get('status'),'queries':[query],'query_runs':[run]})
+            except (KeyError,TypeError,ValueError,RuntimeError):
+                unconfirmed.append({'category':query.get('query_family'),'reason':'请求结果未完整确认'})
+        proof.update(kind=kind,gaps=unconfirmed+[
+                          {'category':name,'reason':'尚未开始'} for name in planned if name not in observed],
+                     unfinished_merchants=[{'category':r.get('query_family'),'merchant':row.get('business_name') or '名称未确认',
+                                            'reason':{'network_error':'商家详情读取超时或连接中断',
+                                                      'access_blocked':'地图来源要求验证',
+                                                      'parse_incomplete':'商家资料缺失'}.get(row.get('detail_status'),'详情未确认')}
+                                           for r,row in observations if row.get('detail_status')!='ok']+
+                                          [{'category':r.get('query_family'),
+                                            'merchant':item.get('raw_record',{}).get('business_name') or '名称未确认',
+                                            'reason':'缺少可核对的店铺名称或地图来源，原观察已保留'}
+                                           for r in runs for item in r.get('rejected_records',[])])
+        active=bool((self.active_request_id and not (finishing_here and self.active_request_id==task['id'])) or db.execute(
             "SELECT 1 FROM dashboard_map_tasks WHERE status='running'").fetchone()
             or any(row['status']=='running' for row in receipts))
         if active:
             return {**proof,'in_flight':True,'reason':'仍有地图请求或城市正在处理。'}
-        if (task['status']!='failed' or task['phase']!='saving_results'
+        if (task['status']!='failed' or task['phase'] not in ('saving_results','contact_checks')
                 or not any(row['status']=='failed' and row['finished_at'] for row in receipts)
                 or len(queries)!=len(runs) or not planned or planned[:len(queries)]!=observed
                 or [run.get('query_family') for run in runs]!=observed
                 or len(set(observed))!=len(observed)):
             return {**proof,'reason':'失败结束回执或已执行类别无法核实。'}
-        for query in queries:
+        for query,run in zip(queries,runs):
             snapshot=query.get('snapshot_id')
             sequence=[e for e in events if e.get('query_family')==query['query_family']
                       and e['phase'] in ('maps_query_started','maps_query_finished')]
@@ -525,11 +581,20 @@ class MapsWorkflow:
                     or sequence[1]['phase']!='maps_query_finished'
                     or any(sequence[1].get(key)!=query.get(key) for key in
                            ('snapshot_id','status','terminal_evidence','results_count'))
-                    or not any(run.get('snapshot_id')==snapshot and
-                               run.get('query_family')==query['query_family'] for run in runs)):
+                    or any(run.get(key)!=query.get(key) for key in ('snapshot_id','status','terminal_evidence'))
+                    or len(run.get('results',[]))!=query.get('results_count')):
                 return {**proof,'reason':'无法确认每个已开始请求都已结束。'}
         if sum(e['phase']=='maps_query_started' for e in events)!=len(queries):
             return {**proof,'reason':'仍有无法对应的原始请求。'}
+        # Older snapshots lack the process-exit flag. A persisted, parsed detail
+        # navigation receipt can still establish that the browser returned normally.
+        for run in runs:
+            raw=run.get('raw_observations',[])
+            legacy_navigation=bool(raw and all(isinstance(row.get('detail_navigation'),dict) for row in raw)
+                                   and (run.get('request_count') or legacy_verification)
+                                   and 'PUBLIC_MAPS_PROCESS_TIME_BUDGET_REACHED' not in run.get('error',''))
+            if run.get('browser_stopped',legacy_navigation) is not True:
+                return {**proof,'reason':'浏览器退出回执不足，暂不能确认请求已经停止。'}
         proof['in_flight']=False
         members=db.execute('SELECT * FROM dashboard_map_members WHERE run_id=?',(task['id'],)).fetchall()
         conflicts=db.execute('SELECT * FROM dashboard_map_conflicts WHERE run_id=?',(task['id'],)).fetchall()
@@ -538,13 +603,26 @@ class MapsWorkflow:
         except (KeyError,ValueError,RuntimeError):
             return {**proof,'reason':'已保存记录无法和部分回执逐条对应。'}
         proof['saved_count']=len(members)
-        if (task['contact_job'] or conflicts or any(row['validation_status'] not in
-                ('outside_active_city','location_review','rejected') for row in members)):
-            return {**proof,'reason':'还有联系方式任务或来源冲突，需要先核对。'}
+        for row in members:
+            saved=db.execute('SELECT provider_result_id FROM lead_discovery_results WHERE id=?',(row['merchant_id'],)).fetchone()
+            if not saved or saved[0]!=json.loads(row['result_json'])['provider_result_id']:
+                return {**proof,'reason':'商家保存记录与地图来源编号无法对应。'}
+        if conflicts:
+            proof['source_conflicts']=len(conflicts)
+        if not self._contacts_accounted_for(task,members):
+            return {**proof,'reason':'还有联系方式处理结果需要先对账。'}
         head=self._queue_head(db)
-        if not self.pause_file.exists() or not head or head['id']!=task['id']:
+        if not (finishing_here or self.pause_file.exists()) or not head or head['id']!=task['id']:
             return {**proof,'reason':'仅可处理已暂停批次的当前阻塞城市。'}
-        return {**proof,'allowed':True,'reason':'任务已停止，已有记录已对账。可以保留资料并跳过。'}
+        if kind=='platform_restriction':
+            return {**proof,'allowed':legacy_verification,'reason':'地图来源要求验证或限流。继续前请先确认访问恢复；系统不会自动推进。'}
+        if conflicts and kind in ('unknown','incomplete_details') and not proof['gaps']:
+            kind='source_conflict'
+        if kind=='unknown' and self._can_set_aside(db,task):
+            kind='reconciled_failure'
+        if kind not in ('network_error','incomplete_details','source_conflict','reconciled_failure'):
+            return {**proof,'reason':'本轮中断原因仍需核查，暂不继续采集。'}
+        return {**proof,'kind':kind,'allowed':True,'auto_allowed':True,'reason':'任务已停止，已有记录已对账。可以保留资料并跳过。'}
 
     def skip_saved_conflict(self,run_id):
         # User sets this city aside, preserving failed receipts and data. No replay.
@@ -555,18 +633,14 @@ class MapsWorkflow:
             if not head or head['id']!=run_id or head['status'] not in ('failed','interrupted'):
                 raise ValueError('只有当前失败或中断的城市可以标记异常并跳过')
             task=db.execute('SELECT * FROM dashboard_map_tasks WHERE id=?',(run_id,)).fetchone()
-            receipts=db.execute("SELECT status,error,finished_at FROM job_runs WHERE stage='inventory_maps' AND (run_id=? OR run_id GLOB ?)",(run_id,run_id+':failed:*')).fetchall()
-            if task['status'] not in ('queued','failed','interrupted') or not any(r['status']=='failed' for r in receipts) or any(r['status']=='running' for r in receipts) or self.active_request_id==run_id:
+            events,receipts=self._isolation_receipts(db,run_id)
+            if task['status'] not in ('failed','interrupted') or not any(r['status']=='failed' for r in receipts) or any(r['status']=='running' for r in receipts) or self.active_request_id or db.execute("SELECT 1 FROM dashboard_map_tasks WHERE status='running'").fetchone():
                 raise ValueError('执行权或失败回执尚未确认，不能跳过')
-            partial=None
-            if not self._can_set_aside(db,task):
-                events=[json.loads(row[0]) for row in db.execute(
-                    'SELECT event_json FROM dashboard_map_events WHERE run_id=? ORDER BY id',(run_id,))]
-                partial=self._partial_skip(db,task,json.loads(task['collector_json']),events,receipts)
-                if not partial['allowed']:
-                    raise ValueError(partial['reason'])
+            partial=self._partial_skip(db,task,json.loads(task['collector_json']),events,receipts)
+            if not partial['allowed']:
+                raise ValueError(partial['reason'])
             reason=task['error'] or next((r['error'] for r in reversed(receipts) if r['error']), '') or '原请求状态需核查'
-            self._set_aside(db,run_id,reason,'user_set_aside_partial' if partial else 'user_set_aside_without_replay',partial)
+            self._set_aside(db,run_id,reason,'user_set_aside_partial',partial)
 
     def process_one(self):
         with closing(self._db()) as db, db:
@@ -574,7 +648,18 @@ class MapsWorkflow:
             running=db.execute("SELECT id FROM dashboard_map_tasks WHERE status='running' AND phase='contact_checks' AND contact_job IS NOT NULL ORDER BY rowid LIMIT 1").fetchone()
             candidate=running or head
             task=db.execute('SELECT t.*,q.city,q.state FROM dashboard_map_tasks t JOIN retail_city_queue q ON q.id=t.city_id WHERE t.id=?',(candidate['id'],)).fetchone() if candidate else None
-            if task and not running and head['status'] in ('failed','interrupted'):return False
+            if task and not running and head['status'] in ('failed','interrupted'):
+                batch=self._batches(db).get(task['id']) if self.pause_reason()=='failure' else None
+                if not batch or not batch['safe_skip'] or not task['contact_job']:
+                    return False
+                # Contact checks may have finished after the map interruption.
+                # Re-read both the pause reason and the head under the claim lock.
+                db.execute('BEGIN IMMEDIATE')
+                latest=self._queue_head(db)
+                if self.pause_reason()!='failure' or not latest or latest['id']!=task['id'] or latest['status']!='failed':
+                    return False
+                task=db.execute('SELECT * FROM dashboard_map_tasks WHERE id=?',(latest['id'],)).fetchone()
+                return self._auto_set_aside(db,task)
         if not task or task['status'] in ('failed','interrupted'):return False
         if task['status']=='running':
             if task['phase']=='contact_checks' and task['contact_job'] is not None:
@@ -933,7 +1018,11 @@ class MapsWorkflow:
                     for category in reviewed:
                         anomalies.append({'kind':'资料异常 · 商家资料待核查','reason':str(category.get('query_family') or '未知类别')+'：'+str(len(category['review_records']))+' 条；'+str(category.get('exception') or '资料不完整')})
                 r['retry_allowed']=False;r['retry_block_reason']='原请求及保存状态需先核查，不能直接重新搜索。' if r['status'] in ('failed','interrupted') else None
-                r['skip_allowed']=(r['status'] in ('failed','interrupted') and any(x['status']=='failed' for x in receipts) and not any(x['status']=='running' for x in receipts) and self.active_request_id!=r['id'] and self._can_set_aside(db,row))
+                r['skip_allowed']=False
+                if r['status'] in ('failed','interrupted') and capture.get('query_runs') and self.pause_file.exists():
+                    proof=self._partial_skip(db,row,capture,*self._isolation_receipts(db,r['id']))
+                    r['skip_allowed']=proof['allowed']
+                    r['retry_block_reason']=proof['reason']
                 r['coverage_status']='bounded';r['source_attempts']=None;r['source_responses']=None
                 if r['status']=='finished' and not self._finished(db,r['id']):
                     r['status']='interrupted';r['error']='地图任务缺少一致的 Inventory 完成回执，需要核查。';r['retry_allowed']=False

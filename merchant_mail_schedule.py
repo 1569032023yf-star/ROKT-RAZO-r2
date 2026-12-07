@@ -33,7 +33,9 @@ GRACE_SECONDS = 15 * 60
 INTERNAL_GRACE_SECONDS = 60
 CLAIM_SECONDS = 180
 MAILBOX_POLL_SECONDS = 300
-VERSION = 'r2-mail-schedule-2'
+VERSION = 'r2-mail-schedule-3'
+ACCOUNT_DAILY_LIMIT = 20
+ACCOUNT_SEND_ZONE = 'Asia/Taipei'
 EDITABLE = ('scheduled','missed','cancelled','blocked','paused')
 VERIFIED_MAPS_LEAD = 'r2_verified_maps_broad_ready'
 VERIFIED_ARCHIVE_LEAD = 'r2_verified_archived_contact'
@@ -76,6 +78,14 @@ def wall_time(value, name, fold):
 
 def stamp(utc, name='Etc/UTC'):
     return datetime.fromtimestamp(utc,timezone.utc if name=='Etc/UTC' else zone(name)).isoformat(timespec='seconds')
+
+
+def customer_attempts_on_account_day(db, timestamp):
+    account=zone(ACCOUNT_SEND_ZONE)
+    instant=datetime.fromtimestamp(timestamp,account)
+    start=int(instant.replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+    return db.execute("""SELECT count(*) FROM dashboard_mail_dispatch
+        WHERE lead_id IS NOT NULL AND attempted_at>=? AND attempted_at<=?""",(start,timestamp)).fetchone()[0]
 
 
 def flags(db):
@@ -430,9 +440,11 @@ class Schedule:
                 UNION ALL SELECT 1 FROM leads WHERE organization_key<>'' AND organization_key=?
                     AND organization_first_outreach_sent_at<>''
                 UNION ALL SELECT 1 FROM dashboard_mail_dispatch WHERE plan_id<>?
-                    AND (lead_id=? OR lower(recipient)=lower(?)) AND status IN ('scheduled','sending','accepted','unknown')
+                    AND (lead_id=? OR lower(recipient)=lower(?) OR
+                         (?<>'' AND lead_id IN (SELECT id FROM leads WHERE organization_key=?)))
+                    AND status IN ('scheduled','sending','accepted','unknown')
                 LIMIT 1''',(recipient,lead['id'],recipient,lead['id'],recipient,lead['organization_key'],
-                            plan_id,lead['id'],recipient)).fetchone():
+                            plan_id,lead['id'],recipient,lead['organization_key'],lead['organization_key'])).fetchone():
             raise ValueError('此收件人有拦截记录、历史发送或另一份待执行计划。')
         return lead
 
@@ -588,11 +600,24 @@ class Schedule:
             schedule = db.execute('SELECT revision FROM dashboard_mail_schedules WHERE plan_id=?',(plan_id,)).fetchone()
             if not schedule or schedule[0]!=revision:
                 raise ValueError('计划版本已改变，请先刷新。')
+            if db.execute("SELECT 1 FROM dashboard_mail_dispatch WHERE plan_id=? AND status IN ('sending','unknown')",(plan_id,)).fetchone():
+                raise ValueError('还有正在投递或结果待核对的邮件。请先核对发送回执。')
             cancelled = db.execute('''UPDATE dashboard_mail_dispatch SET status='cancelled',reason=''
                 WHERE plan_id=? AND status IN ('scheduled','missed')''',(plan_id,)).rowcount
             if cancelled:
                 db.execute("UPDATE dashboard_mail_schedules SET revision=revision+1 WHERE plan_id=?",(plan_id,))
             return {'cancelled':cancelled}
+
+    def delete_draft(self, plan_id):
+        with closing(self.mail.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM dashboard_mail_schedules WHERE plan_id=?',(plan_id,)).fetchone():
+                raise ValueError('已安排的邮件只能取消并归档。')
+            if db.execute('SELECT 1 FROM dashboard_mail_dispatch WHERE plan_id=?',(plan_id,)).fetchone():
+                raise ValueError('这份计划已有发送记录，无法删除。')
+            if not db.execute('DELETE FROM dashboard_mail_preview WHERE id=?',(plan_id,)).rowcount:
+                raise ValueError('找不到这份邮件草稿，请刷新。')
+        return {'id':plan_id,'status':'deleted'}
 
     def control(self, paused):
         with closing(self.mail.connect()) as db, db:
@@ -650,6 +675,10 @@ class Schedule:
                                (gate,row['plan_id'],row['position']))
                     continue
                 if row['lead_id'] is not None:
+                    if customer_attempts_on_account_day(db,clock)>=ACCOUNT_DAILY_LIMIT:
+                        db.execute("UPDATE dashboard_mail_dispatch SET reason=? WHERE plan_id=? AND position=?",
+                                   ('已达到全账户今日发送上限',row['plan_id'],row['position']))
+                        continue
                     try:
                         if self.outreach and self.outreach._activity(db,row['plan_id']):
                             self.outreach._verify_frozen_contact(db,json.loads(row['snapshot']))

@@ -32,7 +32,7 @@ async function api(url,opts={}){
 }
 const post=(p,v)=>api(p,{method:'POST',body:JSON.stringify(v)});
 const notice=(s,bad=false)=>{$('notice').innerHTML=s?`<div class="${bad?'error':'success'}">${esc(s)}</div>`:''};
-function view(name){if(name==='plan'){document.querySelector('[data-tool="collection"]').click();return;}document.querySelectorAll('[id^=view-]').forEach(x=>x.hidden=x.id!==`view-${name}`);document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.view===name));$('page-title').textContent=({overview:'搜索总览',cities:'州与城市','local-retained':'本机保留线索',plan:'选择下一座城市',history:'运行记录',templates:'邮件模板'})[name];window.scrollTo(0,0);}
+function view(name){if(name==='plan'){document.querySelector('[data-tool="collection"]').click();return;}document.querySelectorAll('[id^=view-]').forEach(x=>x.hidden=x.id!==`view-${name}`);document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.view===name));$('page-title').textContent=({overview:'搜索总览',cities:'州与城市','local-retained':'本机保留线索',plan:'选择下一座城市',history:'运行记录',templates:'我的邮件模板'})[name];window.scrollTo(0,0);}
 const cities=()=>state.snapshot?.observations?.catalog?.data?.cities||[];
 const cityName=id=>{const c=cities().find(x=>x.id===id);return c?`${c.city}, ${c.state}`:id?'城市 #'+id:'未知'};
 const labels={pending:'待处理',QUEUED:'排队记录',PENDING:'待处理',active:'执行记录中',places_matrix_completed_web_pending:'地图查询结束，城市未关闭',search_matrix_exhausted:'历史搜索结束',CONTACT_ENRICHMENT_IN_PROGRESS:'历史联系信息处理',completed:'已完成',review_recovery:'恢复记录',manual_review_needed:'人工审核记录',rejected:'已排除',no_public_email:'没有公开邮箱',website_not_found:'未找到官网',contact_form_pool:'联系表单',existing_lead_linked:'关联既有商家',history_blocked:'历史记录拦截',identity_review:'身份待确认',outside_active_city:'城市范围外'};

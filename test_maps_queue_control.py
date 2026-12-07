@@ -218,7 +218,12 @@ class QueueControlApiTests(unittest.TestCase):
                         with closing(maps._db()) as db, db:
                             db.execute("UPDATE dashboard_map_tasks SET status='failed',phase='saving_results',collector_json=? WHERE id=?",(json.dumps(capture),head['id']))
                             db.execute("INSERT INTO job_runs(run_id,stage,business_date,status,process_id,dry_run,finished_at,error) VALUES(?,'inventory_maps','2026-01-01','failed',1,0,'time','fixture failure')",(head['id'],))
+                        for run in capture['query_runs']:
+                            run['browser_stopped']=True
+                        with closing(maps._db()) as db, db:
+                            db.execute("UPDATE dashboard_map_tasks SET collector_json=? WHERE id=?",(json.dumps(capture),head['id']))
                         for query in capture['queries']:
+                            maps._progress(head['id'],{**query,'phase':'maps_query_started'})
                             maps._progress(head['id'],{**query,'phase':'maps_query_finished'})
                         post('pause')
                         request=urllib.request.Request(base+'/api/maps-skip-conflict',

@@ -34,6 +34,19 @@ def require_customer_body(entry):
         raise ValueError('模板变量还没有替换成实际内容，请在模板中重新插入变量，再生成计划。')
 
 
+OUTREACH_TYPES = {
+    'toy': '玩具店和游戏店', 'book': '书店', 'gift': '礼品店和纪念品店',
+    'museum': '博物馆及景点商店', 'retail': '通用零售商',
+}
+
+
+def _types(value):
+    if (not isinstance(value,list) or any(not isinstance(key,str) or key not in OUTREACH_TYPES for key in value)
+            or len(value)!=len(set(value))):
+        raise ValueError('请选择有效的适用商家类型。')
+    return [key for key in OUTREACH_TYPES if key in value]
+
+
 class VersionConflict(Exception):
     pass
 
@@ -67,6 +80,11 @@ def _connect(store):
         message_id TEXT PRIMARY KEY, server_message_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS template_catalog (
         template_id TEXT PRIMARY KEY, name TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS template_outreach_types (
+        template_id TEXT PRIMARY KEY, types TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS template_version_sequence (
+        id INTEGER PRIMARY KEY CHECK(id=1), high_water INTEGER NOT NULL);
+      INSERT OR IGNORE INTO template_version_sequence SELECT 1,coalesce(max(version),0) FROM template_versions;
       CREATE TABLE IF NOT EXISTS template_publication_history (
         template_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(template_id,version));
       INSERT OR IGNORE INTO template_publication_history SELECT template_id,version FROM template_publication;
@@ -87,11 +105,19 @@ def _version(row):
 
 
 def _catalog(conn):
-    rows=conn.execute("""SELECT c.*,p.version,p.published_at FROM template_catalog c
-        LEFT JOIN template_publication p USING(template_id) ORDER BY c.archived,c.name,c.template_id""")
+    rows=conn.execute("""SELECT c.*,p.version,p.published_at,t.types,
+        (SELECT max(created_at) FROM template_versions v WHERE v.template_id=c.template_id) AS saved_at
+        FROM template_catalog c LEFT JOIN template_publication p USING(template_id)
+        LEFT JOIN template_outreach_types t USING(template_id) ORDER BY c.archived,c.name,c.template_id""")
     return [{'template_id':r['template_id'],'name':r['name'],'archived':bool(r['archived']),
+             'types':json.loads(r['types'] or '[]'),'saved_at':r['saved_at'],
              'published':{'version':r['version'],'published_at':r['published_at']} if r['version'] else None}
             for r in rows]
+
+
+def catalog(store):
+    with closing(_connect(store)) as conn:
+        return _catalog(conn)
 
 
 def read(store, template_id=TEMPLATE_ID):
@@ -116,7 +142,11 @@ def _revision(conn, template_id):
 
 
 def _next_version(conn):
-    return conn.execute('SELECT coalesce(max(version),0)+1 FROM template_versions').fetchone()[0]
+    old=conn.execute('SELECT high_water FROM template_version_sequence WHERE id=1').fetchone()[0]
+    highest=conn.execute('SELECT coalesce(max(version),0) FROM template_versions').fetchone()[0]
+    version=max(old,highest)+1
+    conn.execute('UPDATE template_version_sequence SET high_water=? WHERE id=1',(version,))
+    return version
 
 
 def _record(conn, version):
@@ -151,6 +181,7 @@ def manage(store, value):
                 'SELECT 1 FROM template_catalog WHERE name=? COLLATE NOCASE AND template_id<>?',
                 (name,template_id if action=='rename' else '')).fetchone():
             raise ValueError('已有同名邮件模板，请使用另一个名称。')
+        selected_types=_types(value['types']) if 'types' in value else None
         if action in ('create','copy'):
             source=None
             if action=='copy':
@@ -160,6 +191,10 @@ def manage(store, value):
                     raise ValueError('请选择要复制的已保存版本。')
             template_id='rokt-local-'+uuid4().hex
             conn.execute('INSERT INTO template_catalog VALUES(?,?,0)',(template_id,name))
+            if source and selected_types is None:
+                inherited=conn.execute('SELECT types FROM template_outreach_types WHERE template_id=?',
+                                       (source['template_id'],)).fetchone()
+                selected_types=json.loads(inherited[0]) if inherited else []
             if source:
                 conn.execute('INSERT INTO template_versions VALUES(?,?,?,?,?,?,?)',
                     (template_id,_next_version(conn),_now(),source['subject'],source['html'],source['text_body'],source['asset_ids']))
@@ -167,19 +202,24 @@ def manage(store, value):
             conn.execute('UPDATE template_catalog SET name=? WHERE template_id=?',(name,template_id))
         elif action in ('archive','restore'):
             conn.execute('UPDATE template_catalog SET archived=? WHERE template_id=?',(int(action=='archive'),template_id))
-        else:
+        elif action!='types' or selected_types is None:
             raise ValueError('无法识别此模板操作。')
+        if selected_types is not None:
+            conn.execute('INSERT OR REPLACE INTO template_outreach_types VALUES(?,?)',
+                         (template_id,json.dumps(selected_types)))
     return read(store,template_id)
 
 
-def _impact(conn, version, business_db):
+def _impact(conn, version, business_db, *, allow_deleted=False):
     row=_record(conn,version)
-    if not row or _deleted(conn,version):
+    if not row or (_deleted(conn,version) and not allow_deleted):
         raise ValueError('找不到该模板版本，请重新读取。')
     template_id=row['template_id']
     current=conn.execute('SELECT 1 FROM template_publication WHERE template_id=? AND version=?',(template_id,version)).fetchone()
     published=conn.execute('SELECT 1 FROM template_publication_history WHERE template_id=? AND version=?',(template_id,version)).fetchone()
     tests=conn.execute('SELECT count(*) FROM template_qa_runs WHERE template_version=?',(version,)).fetchone()[0]
+    tests+=conn.execute("SELECT count(*) FROM template_dry_runs WHERE json_extract(snapshot,'$.version')=?",
+                        (version,)).fetchone()[0]
     plans=scheduled=sent=activities=0
     if business_db:
         tables={r[0] for r in business_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -196,8 +236,10 @@ def _impact(conn, version, business_db):
                 (json_extract(snapshot,'$.template_id')=? AND json_extract(snapshot,'$.version')=?)""",
                 (reference,template_id,version)).fetchone()[0]
         if 'dashboard_outreach' in tables:
-            activities=business_db.execute("SELECT count(*) FROM dashboard_outreach WHERE json_extract(rules,'$.version')=?",
-                                           (version,)).fetchone()[0]
+            activities=business_db.execute('''SELECT count(*) FROM dashboard_outreach a
+                WHERE json_extract(a.rules,'$.version')=? OR EXISTS(
+                  SELECT 1 FROM json_each(a.rules,'$.segments') s WHERE json_extract(s.value,'$.version')=?)''',
+                (version,version)).fetchone()[0]
         if 'send_log' in tables:
             sent=business_db.execute('SELECT count(*) FROM send_log WHERE template_id=?',(reference,)).fetchone()[0]
     return {'allowed':not (current or published or tests or plans or scheduled or sent or activities),'current':bool(current),
@@ -220,6 +262,36 @@ def delete_version(store, value, business_db=None):
         row=_record(conn,version)
         conn.execute('INSERT INTO template_deleted_versions VALUES(?,?,?)',(row['template_id'],version,_now()))
     return {'deleted':version}
+
+
+def _template_impact(conn, template_id, business_db):
+    if business_db is None or not conn.execute('SELECT 1 FROM template_catalog WHERE template_id=?',(template_id,)).fetchone():
+        raise ValueError('无法核对该模板或它的邮件记录。')
+    versions=conn.execute('SELECT version FROM template_versions WHERE template_id=?',(template_id,)).fetchall()
+    impacts=[_impact(conn,row[0],business_db,allow_deleted=True) for row in versions]
+    asset_ids={asset_id for row in conn.execute('SELECT asset_ids FROM template_versions WHERE template_id=?',(template_id,))
+               for asset_id in json.loads(row[0])}
+    return {'allowed':template_id!=TEMPLATE_ID and all(item['allowed'] for item in impacts),
+            'versions':len(versions),'images_retained':len(asset_ids),
+            **{key:sum(item[key] for item in impacts) for key in ('published','tests','plans','scheduled','sent','activities')}}
+
+
+def template_delete_impact(store, template_id, business_db):
+    with closing(_connect(store)) as conn:
+        return _template_impact(conn,template_id,business_db)
+
+
+def delete_template(store, value, business_db):
+    template_id=value.get('template_id')
+    if value.get('confirmed') is not True or not isinstance(template_id,str):
+        raise ValueError('请先核对影响并确认删除模板。')
+    with closing(_connect(store)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if not _template_impact(conn,template_id,business_db)['allowed']:
+            raise ValueError('此模板是系统默认模板，或已发布、被邮件记录引用。可在模板列表中归档。')
+        for table in ('template_deleted_versions','template_versions','template_outreach_types','template_catalog'):
+            conn.execute(f'DELETE FROM {table} WHERE template_id=?',(template_id,))
+    return {'deleted_template':template_id}
 
 
 def save(store, value):

@@ -56,7 +56,13 @@ function operationError(anchor,error){
 window.roktFeedback={show:feedback,focus:focusField,error:operationError};
 const statuses={queued:'排队中',running:'采集中',finished:'采集完成',failed:'采集失败',interrupted:'执行中断，待核查',skipped:'采集异常，已跳过（待核查）'};
 const pendingKey='rokt-live-pending-batch', draftKey='rokt-city-draft';
-let collectionSource=sessionStorage.getItem('rokt-collection-source')||'browser_maps',collectionLimit=5;
+let collectionSource=sessionStorage.getItem('rokt-collection-source')||'browser_maps',collectionLimit=5,safeSkip=false,mapSafeSkipSupported=false;
+const safeSkipLabel=node('label','本批可安全跳过已对账的异常城市并继续');
+safeSkipLabel.className='collection-safe-skip';safeSkipLabel.hidden=true;
+const safeSkipInput=node('input','');safeSkipInput.type='checkbox';
+safeSkipLabel.prepend(safeSkipInput);
+safeSkipLabel.append(node('small','遇到地图验证、限流或结果无法核对时仍会暂停。'));
+el('collection-limit-label').after(safeSkipLabel);
 const validCollectionLimit=value=>String(value).trim()!==''&&Number.isInteger(Number(value))&&Number(value)>=1&&Number(value)<=20;
 const sourceOf=run=>run?.source||'seattle_active_licenses';
 const sourceName=source=>source==='browser_maps'?'地图搜索':'营业执照';
@@ -110,16 +116,18 @@ function openTemplateField(id){
   sessionStorage.setItem('rokt-return-to-plan',integrated?'root':'workbench');
   if(!integrated){location.assign('/#'+id);return;}
   document.querySelector('.nav[data-view="templates"]')?.click();
+  document.dispatchEvent(new CustomEvent('rokt-template-focus',{detail:id}));
   focusField(document.getElementById(id));
 }
 function view(name){
+  if(name==='plans'&&chosen.size)advancedMail.open=true;
   if(name==='plans'&&(el('view-plans').hidden||!plansLoaded))
-    Promise.all([readTemplateChoices(),readPlans(),readOutreach()]).catch(e=>{el('mail-msg').textContent=e.message;});
+    Promise.all([readTemplateChoices(),readPlans(),readOutreach(),readOutreachAvailability()]).catch(e=>{el('mail-msg').textContent=e.message;});
   for(const key of ['merchants','collection','plans'])el('view-'+key).hidden=key!==name;
   if(!integrated){
     root.querySelectorAll('nav [data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===name));
-    el('page-title').textContent={merchants:'商家管理',collection:'城市采集',plans:'邮件预览'}[name];
-    el('page-subtitle').textContent={merchants:'按城市整理商家资料，准备下一次联系。',collection:'一次安排多个城市，运行状态请查看进度。',plans:'核对每家商户的收件地址、模板与邮件正文。'}[name];
+    el('page-title').textContent={merchants:'商家管理',collection:'城市采集',plans:'客户开发'}[name];
+    el('page-subtitle').textContent={merchants:'按城市整理商家资料，准备下一次联系。',collection:'一次安排多个城市，运行状态请查看进度。',plans:'按商家类型匹配话术，核对后统一安排。'}[name];
     el('arrange-cities').hidden=name!=='merchants';
   }
   sessionStorage.setItem('rokt-view',name);
@@ -128,11 +136,12 @@ function view(name){
 if(!integrated)document.querySelector('.brand').onclick=e=>{e.preventDefault();view('merchants');};
 root.querySelectorAll(integrated?'[data-wb-view]':'[data-view]').forEach(b=>b.onclick=()=>view(integrated?b.dataset.wbView:b.dataset.view));
 function saveDraft(){
- const value=collectionSource==='browser_maps'?{source:collectionSource,limit_per_query:validCollectionLimit(collectionLimit)?Number(collectionLimit):collectionLimit,places:draft}:draft;
+ const value=collectionSource==='browser_maps'?{source:collectionSource,limit_per_query:validCollectionLimit(collectionLimit)?Number(collectionLimit):collectionLimit,safe_skip:safeSkip,places:draft}:draft;
  sessionStorage.setItem(draftStorageKey(),JSON.stringify(value));
 }
 function loadDraft(){
  const value=JSON.parse(sessionStorage.getItem(draftStorageKey()))||[];
+ safeSkip=collectionSource==='browser_maps'&&value.safe_skip===true;
  if(Array.isArray(value))return value;
  if(collectionSource==='browser_maps')collectionLimit=validCollectionLimit(value.limit_per_query)?Number(value.limit_per_query):5;
  return Array.isArray(value.places)?value.places:[];
@@ -155,6 +164,7 @@ function renderDraft(){
   el('city').disabled=busy||pending;el('collection-source').disabled=busy||pending;
   el('collection-source').value=collectionSource;
   el('collection-limit-label').hidden=collectionSource!=='browser_maps';el('collection-limit').disabled=busy||pending;el('collection-limit').value=String(collectionLimit);
+  safeSkipLabel.hidden=collectionSource!=='browser_maps'||!mapSafeSkipSupported;safeSkipInput.checked=safeSkip;safeSkipInput.disabled=busy||pending;
   const validLimit=validCollectionLimit(collectionLimit);el('collection-limit').setAttribute('aria-invalid',String(!validLimit));
   el('draft-scope').textContent=collectionSource==='browser_maps'?(validLimit?'本批 '+draft.length+' 座城市 · 每城三类，每类最多 '+Number(collectionLimit)+' 条，每城合计最多 '+(Number(collectionLimit)*3)+' 条搜索结果再去重；覆盖有限。':'请输入 1–20 之间的整数后再启动。'):'本批 '+draft.length+' 座城市 · 按原营业执照来源采集。';
   el('collection-source-note').textContent=collectionSource==='browser_maps'?'地图搜索 → 官网核实 → 公开业务邮箱查询。每城搜索 toy store、book store、gift shop 三类，'+(validLimit?'每类取前 '+Number(collectionLimit)+' 条并去重':'每类数量待设置为 1–20 的整数')+'；本轮覆盖有限，不代表全城商家已搜完。':'西雅图市有效营业执照，按登记城市筛选玩具游戏、书店、礼品零售；其他城市仅覆盖在西雅图持证的商家。';
@@ -168,6 +178,7 @@ function renderDraft(){
   el('start').textContent=pending?'查询并重试原提交':busy?'正在提交…':'启动这批采集';
 }
 el('collection-limit').oninput=()=>{collectionLimit=el('collection-limit').value;renderDraft();};
+safeSkipInput.onchange=()=>{safeSkip=safeSkipInput.checked;saveDraft();};
 el('collection-source').onchange=()=>{
  saveDraft();collectionSource=el('collection-source').value;sessionStorage.setItem('rokt-collection-source',collectionSource);draft=loadDraft();
  if(collectionSource==='browser_maps'){el('auto-require').checked=false;if(el('auto-mode').value==='records')el('auto-mode').value='small';}
@@ -185,7 +196,7 @@ el('start').onclick=async()=>{
   if(collectionSource==='browser_maps'&&!validCollectionLimit(collectionLimit)){feedback(el('message'),[{message:'每类最多采集数量须为 1–20 之间的整数。'}],[],()=>({direct:true,run:()=>focusField(el('collection-limit'))}));return;}
   busy=true;renderDraft();
   try{
-    const pending=JSON.parse(sessionStorage.getItem(pendingKey))||{request_id:crypto.randomUUID(),place_ids:draft.map(p=>p.id),source:collectionSource,...(collectionSource==='browser_maps'?{limit_per_query:Number(collectionLimit)}:{})};
+    const pending=JSON.parse(sessionStorage.getItem(pendingKey))||{request_id:crypto.randomUUID(),place_ids:draft.map(p=>p.id),source:collectionSource,...(collectionSource==='browser_maps'?{limit_per_query:Number(collectionLimit),...(safeSkip?{safe_skip:true}:{})}:{})};
     sessionStorage.setItem(pendingKey,JSON.stringify(pending));
     await post('/api/queue',pending);sessionStorage.removeItem(pendingKey);draft=[];el('message').textContent='已提交，系统将按当前来源依次执行并保存结果。';
   }catch(e){if(e.status===400)sessionStorage.removeItem(pendingKey);feedback(el('message'),[{message:e.message}],[],()=>null);}
@@ -235,7 +246,7 @@ function renderMapsBatch(){
   for(const city of cities)list.append(node('li',city.city+', '+city.state+' · '+(statuses[city.status]||city.status)));
   box.append(node('p',['正常完成 '+counts.finished,'异常跳过 '+counts.skipped,'正在执行 '+counts.running,
     '等待处理 '+(counts.queued+counts.blocked),'其中阻塞 '+counts.blocked].join(' · ')),
-    node('p',closed?'本批已结束，等待提交下一批。':'列表按提交顺序排列。'),list);
+    node('p',closed?'本批已结束，等待提交下一批。':mapsBatch.safe_skip?'本批已授权安全跳过已对账的异常。':'本批遇到需要隔离的异常时会等待处理。'),list);
 }
 async function mapRunAction(path,runId){
   queueControlBusy=true;renderRuns();
@@ -246,8 +257,10 @@ async function mapRunAction(path,runId){
     el('maps-action-receipt').textContent=receipt.city+' · '+result+' · 任务 '+receipt.id;
     expandedAnomalies.add(runId);
     await refresh(true);
+    return true;
   }catch(error){
     feedback(el('maps-action-receipt'),[{message:error.message}],[],()=>null);
+    return false;
   }finally{
     queueControlBusy=false;renderRuns();
   }
@@ -282,6 +295,10 @@ async function showMapReceipts(container,run){
       node('p','联系方式'+(result.contact_job?'任务 '+result.contact_job:'关联历史回执')+' · '+(contacts.join('、')||'暂无回执')),
       node('p',recovery.reason||'本城无待恢复阶段。'));
     if(recovery.receipt)container.append(node('p','恢复回执 · 保留原失败编号 '+recovery.receipt.previous_receipt));
+    const isolation=result.partial_skip_receipt||result.partial_skip;
+    if(isolation?.reason)container.append(node('p',isolation.reason));
+    for(const gap of isolation?.gaps||[])container.append(node('p',gap.category+' · '+gap.reason));
+    for(const item of isolation?.unfinished_merchants||[])container.append(node('p',item.merchant+' · '+item.reason));
     if(recovery.state==='available'){
       const button=node('button','恢复已有结果');button.type='button';button.disabled=queueControlBusy;
       button.onclick=()=>mapRunAction('/api/maps-recover-saved',run.id);
@@ -311,7 +328,7 @@ function renderRuns(){
   el('skip-city').hidden=!(current?.id===mapsQueueHead?.id && current?.skip_allowed);
   el('skip-city').disabled=queueControlBusy||!mapsQueuePaused;
   el('skip-city').title='保留当前城市的异常和已保存资料，不会重新搜索；跳过后可继续下一城。';
-  el('skip-city').onclick=()=>mapRunAction('/api/maps-skip-conflict',current.id);
+  el('skip-city').onclick=()=>{if(confirm('保留 '+current.count+' 条已保存资料并跳过 '+current.city+'？队列继续保持暂停。'))return mapRunAction('/api/maps-skip-conflict',current.id);};
   if(current?.error && /ssl|urlopen|timed out|connection/i.test(current.error))
     el('run-explanation').textContent='读取来源时连接中断；已停止本城处理，后续城市等待。'+(mapsQueuePaused?' 地图城市队列已暂停。':'');
   if(current?.retry_block_reason)el('run-explanation').textContent+='。'+current.retry_block_reason;
@@ -992,8 +1009,9 @@ async function saveContact(include){
 el('contact-form').onsubmit=e=>{e.preventDefault();saveContact(false);};el('include').onclick=()=>saveContact(true);
 async function readTemplateChoices(){
   const old=sessionStorage.getItem('rokt-plan-template')??el('template-choice').value,result=await request('/api/templates');
+  templateNames=new Map((result.catalog||[]).map(item=>[item.template_id,item.name]));
   const published=(result.catalog||[{name:'默认邮件模板',published:result.published}]).filter(item=>!item.archived&&item.published);
-  const selectedOutreach=outreachTemplate.value;
+  const selectedOutreach=outreachTemplate.value||storedOutreach.version;
   outreachTemplate.replaceChildren(new Option(published.length?'选择已发布邮件模板':'请先发布邮件模板',''),
     ...published.map(item=>new Option(item.name+' · 已发布',item.published.version)));
   outreachTemplate.value=published.some(item=>String(item.published.version)===selectedOutreach)?selectedOutreach:
@@ -1041,131 +1059,371 @@ function planHtmlPreview(entry){
   return details;
 }
 let scheduleStatus=null, plansRead=0, plansLoaded=false, overviewMailAt=0;
+let savedPlans=[], templateNames=new Map(), selectedMessage=null;
 const schedulePath='/api/mail-schedule';
 const scheduleBar=node('div','','plan-schedule');
 scheduleBar.hidden=true;
 el('plans').before(scheduleBar);
-const activityPanel=node('details','','panel outreach-activities');
+
+const activityPanel=node('section','','panel outreach-activities');
 activityPanel.hidden=true;
-activityPanel.append(node('summary','自动发信活动'));
-el('build-plan').closest('.panel').after(activityPanel);
-const activityRows=node('div',''),activityForm=node('form',''),activityFields=node('div','','auto-fields');
-const activityNote=node('p',''),activityPreview=node('div','');
-activityNote.setAttribute('role','status');
-activityForm.append(activityFields);
-const outreachState=outreachField(activityFields,'州（如 WA）','text');
-const outreachCity=outreachField(activityFields,'城市','text');
-const outreachIndustry=outreachField(activityFields,'行业关键词','text');
-const outreachEmail=outreachField(activityFields,'邮箱包含','text');
-const outreachEligibility=node('select',''),eligibilityLabel=node('label','商家资格范围');
-for(const [value,label] of [['email','全部符合发送资格'],['recontact','符合现有门禁的重新联系候选']]){
-  const option=node('option',label);option.value=value;outreachEligibility.append(option);
+const advancedMail=node('details','','panel advanced-mail');
+const plansView=el('view-plans');
+plansView.classList.add('customer-outreach-view');
+const snapshotNote=plansView.querySelector('.source-note');
+if(snapshotNote){
+  const help=node('details','','outreach-help');
+  help.append(node('summary','邮件快照说明'),node('p',snapshotNote.textContent));
+  snapshotNote.replaceWith(help);
 }
-eligibilityLabel.append(outreachEligibility);activityFields.append(eligibilityLabel);
-const outreachProduct=outreachField(activityFields,'产品名称','text');
-const outreachTotal=outreachField(activityFields,'最多收件人数','number','40');
-outreachTotal.min='1';outreachTotal.max='1000';
-const outreachDaily=outreachField(activityFields,'每日上限','number','20');
-outreachDaily.min='1';outreachDaily.max='40';
-const outreachStart=outreachField(activityFields,'开始日期','date');
-const outreachEnd=outreachField(activityFields,'结束日期','date');
-const outreachTime=outreachField(activityFields,'商家当地开始时间','time','10:00');
+advancedMail.append(node('summary','高级：手动选择、单独计划和内部测试'),...plansView.children);
+const planReader=advancedMail.querySelector('.plan-layout');
+planReader.classList.add('plan-reader');
+planReader.hidden=true;
+const qaIndex=planReader.firstElementChild;
+qaIndex.classList.add('panel','plan-qa-index');
+qaIndex.querySelector('h2').textContent='内部测试';
+advancedMail.append(qaIndex);
+plansView.append(activityPanel,planReader,advancedMail);
+const planFeedback=node('p','','plan-action-feedback');
+planFeedback.setAttribute('role','status');
+const planGroups=node('div','','plan-groups');
+const activityRows=node('div',''),activityForm=node('form','','outreach-form'),activityFields=node('div','','outreach-fields outreach-fields-main');
+const activityAvailability=node('p','正在核对可安排的商家…','outreach-availability');
+const activityNote=node('p',''),activityIssues=node('div',''),activityPreview=node('div','','outreach-preview');
+activityNote.setAttribute('role','status');
+activityForm.noValidate=true;
+activityForm.append(activityFields);
+const outreachTotal=outreachField(activityFields,'本次联系多少家','number','20');
+outreachTotal.min='1';outreachTotal.max='1000';outreachTotal.required=true;
+const modeLabel=node('label','邮件话术'),outreachMode=node('select','');
+outreachMode.append(new Option('按商家类型自动匹配模板','auto'),new Option('全部商家使用同一模板','single'));
+modeLabel.append(outreachMode);activityFields.append(modeLabel);
+const when=node('div','','outreach-when');
+when.setAttribute('role','group');
+when.setAttribute('aria-label','发送时间');
+activityFields.append(when);
+const outreachStart=outreachField(when,'开始日期','date'),outreachTime=outreachField(when,'商家当地时间','time','10:00');
+outreachStart.value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Taipei'}).format(new Date());
 outreachTime.min='09:00';outreachTime.max='16:59';
-const outreachZone=outreachField(activityFields,'每日上限统计时区','text','Asia/Taipei');
-const outreachDynamic=outreachField(activityFields,'允许之后符合资格的商家加入','checkbox');
-for(const required of [outreachTotal,outreachDaily,outreachStart,outreachEnd,outreachTime,outreachZone])required.required=true;
-const outreachTemplate=node('select',''),outreachTemplateLabel=node('label','活动邮件模板');
+const outreachTemplate=node('select',''),outreachTemplateLabel=node('label','选用已发布模板','outreach-template-choice');
+outreachTemplateLabel.hidden=true;
 outreachTemplateLabel.append(outreachTemplate);
-const outreachReview=node('button','核对活动','secondary');outreachReview.type='submit';
-activityForm.append(outreachTemplateLabel,node('p','仅纳入通过现有资格检查的商家。按当地工作日和工作时间排程，时区未确认的商家略过。'),outreachReview);
-activityPanel.append(activityForm,activityNote,activityPreview,activityRows);
-let confirmedActivity=null,activitySignature='';
+const more=node('details','','outreach-advanced'),advancedFields=node('div','','outreach-fields');
+more.append(node('summary','高级设置'),advancedFields);
+const outreachState=outreachField(advancedFields,'州（如 WA）','text');
+const outreachCity=outreachField(advancedFields,'城市','text');
+const outreachIndustry=outreachField(advancedFields,'行业关键词','text');
+const outreachEmail=outreachField(advancedFields,'邮箱包含','text');
+const outreachDaily=outreachField(advancedFields,'每日上限（账户最多 20 封）','number','20');
+const outreachEnd=outreachField(advancedFields,'结束日期（可留空）','date');
+const outreachProduct=outreachField(advancedFields,'产品名称（模板需要时填写）','text');
+const outreachDynamic=outreachField(advancedFields,'允许之后符合资格的商家加入','checkbox');
+const outreachTypes={toy:'玩具店和游戏店',book:'书店',gift:'礼品店和纪念品店',museum:'博物馆及景点商店',retail:'通用零售商'};
+const allocation=node('fieldset','','outreach-allocation');
+allocation.append(node('legend','自定各类型人数（全部留空时按比例分配）'));
+const allocationFields=node('div','','outreach-fields');
+allocation.append(allocationFields);
+const allocations=Object.fromEntries(Object.entries(outreachTypes).map(([key,label])=>[key,outreachField(allocationFields,label,'number')]));
+more.append(allocation);
+const outreachReview=node('button','预览并确认安排','primary');outreachReview.type='submit';
+const manageTemplates=node('button','我的邮件模板','secondary');manageTemplates.type='button';
+manageTemplates.onclick=()=>openTemplateField('template-catalog');
+const submitRow=node('div','','outreach-submit');
+submitRow.append(outreachReview);
+activityForm.append(outreachTemplateLabel,more,submitRow);
+const heading=node('div','','outreach-heading'),intro=node('div',''),controls=node('div','','outreach-actions');
+intro.append(node('h2','安排客户联系'),activityAvailability);
+controls.append(scheduleBar,manageTemplates);
+heading.append(intro,controls);
+activityPanel.append(heading,activityForm,activityIssues,activityNote,activityPreview,activityRows);
+activityRows.append(planFeedback,planGroups);
+const activityLists={
+  active:node('section','','outreach-list'),draft:node('details','','outreach-list'),history:node('details','','outreach-list'),
+};
+const listBodies=Object.fromEntries(Object.entries(activityLists).map(([key,section])=>{
+  section.append(node(key==='active'?'h2':'summary',{active:'进行中',draft:'草稿',history:'历史记录'}[key]));
+  const body=node('div','');section.append(body);planGroups.append(section);return [key,body];
+}));
+const activityDetailsOpen=new Set();
+const historySearch=node('input','');historySearch.type='search';historySearch.placeholder='搜索历史活动';historySearch.setAttribute('aria-label','搜索历史活动');
+activityLists.history.insertBefore(historySearch,listBodies.history);
+historySearch.oninput=()=>[...listBodies.history.children].forEach(row=>{row.hidden=!row.textContent.toLowerCase().includes(historySearch.value.trim().toLowerCase());});
+let confirmedActivity=null,activitySignature='',availabilityRead=0;
+let outreachActivities=[];
+async function readOutreachAvailability(){
+  if(Date.now()-availabilityRead<60000)return;
+  availabilityRead=Date.now();
+  try{
+    const census=await request(outreachPath+'?summary=1',{timeout:180000});
+    activityAvailability.textContent='当前可安排 '+census.available+' 家 · 已通过资格和类型核对 '+census.eligible+
+      ' 家 · 核对于 '+activityClock(census.checked_at*1000)+'（台北）';
+  }catch(error){activityAvailability.textContent='可安排人数暂时无法读取，可以在预览中重新核对。';}
+}
+const outreachInputs={total:outreachTotal,mode:outreachMode,version:outreachTemplate,start:outreachStart,time:outreachTime,
+  state:outreachState,city:outreachCity,industry:outreachIndustry,email:outreachEmail,daily:outreachDaily,end:outreachEnd,
+  product:outreachProduct,includeNew:outreachDynamic,...allocations};
+const storedOutreach=JSON.parse(sessionStorage.getItem('rokt-customer-draft-fields')||'{}');
+for(const [key,field] of Object.entries(outreachInputs)){
+  if(key==='version'||!Object.hasOwn(storedOutreach,key))continue;
+  if(field.type==='checkbox')field.checked=storedOutreach[key]===true;
+  else field.value=storedOutreach[key];
+}
+outreachTemplateLabel.hidden=outreachMode.value!=='single';
 function activityClock(value){return new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Taipei',hour12:false});}
+function showOutreachIssues(issues){
+  const fields={total:outreachTotal,start:outreachStart,local_time:outreachTime,version:outreachTemplate,product:outreachProduct,daily:outreachDaily};
+  feedback(activityIssues,issues,[],issue=>{
+    if(issue.target==='templates')return {label:'打开我的邮件模板',run:manageTemplates.onclick};
+    if(!fields[issue.target])return null;
+    return {direct:true,run:()=>{if(more.contains(fields[issue.target]))more.open=true;focusField(fields[issue.target]);}};
+  },{summary:'请核对客户联系安排',focus:issues.some(issue=>['start','local_time','version','daily'].includes(issue.target))});
+}
+function drawOutreachPreview(review){
+  confirmedActivity=review.id;
+  activityPreview.replaceChildren();
+  activityNote.textContent='当前 '+review.eligible+' 家通过资格核对 · '+review.available+' 家已匹配模板。';
+  const issues=[];
+  if(review.entries.length<review.rules.total)issues.push({message:'符合本次规则的商家或可用时段不足，可安排 '+review.entries.length+' 家。',target:'total'});
+  if(review.categories.some(category=>category.eligible&&!category.template))issues.push({message:'有商家类型尚未配置已发布模板，该类别不会安排发送。',target:'templates'});
+  showOutreachIssues(issues);
+  const title=node('h3',review.entries.length?'发送计划预览 · '+review.entries.length+' 封':'发送计划预览');
+  const categories=review.categories.filter(category=>category.eligible||category.allocated);
+  const emptyCategories=review.categories.filter(category=>!category.eligible&&!category.allocated);
+  const tableBox=node('div','','outreach-category-table-wrap');
+  if(categories.length){
+    const table=node('table','','outreach-category-table'),columns=node('colgroup','');
+    const head=node('thead',''),headers=node('tr',''),body=node('tbody','');
+    const labels=['商家类型','通过资格','本次分配','邮件模板'];
+    table.setAttribute('role','table');
+    table.setAttribute('aria-label','按商家类型分配的邮件');
+    head.setAttribute('role','rowgroup');
+    body.setAttribute('role','rowgroup');
+    headers.setAttribute('role','row');
+    for(const [index,label] of labels.entries()){
+      columns.append(node('col','',['outreach-col-type','outreach-col-number','outreach-col-number','outreach-col-template'][index]));
+      const cell=node('th',label);
+      cell.scope='col';
+      cell.setAttribute('role','columnheader');
+      headers.append(cell);
+    }
+    head.append(headers);
+    for(const category of categories){
+      const row=node('tr',''),type=node('th',category.label);
+      row.setAttribute('role','row');
+      type.scope='row';
+      type.setAttribute('role','rowheader');
+      row.append(type);
+      const values=[category.eligible,category.allocated,category.template?category.template.name:'未配置发布模板'];
+      for(const [index,value] of values.entries()){
+        const cell=node('td','');
+        cell.setAttribute('role','cell');
+        const label=node('span',labels[index+1],'outreach-cell-label');
+        label.setAttribute('aria-hidden','true');
+        cell.append(label,node('span',String(value),'outreach-cell-value'));
+        if(index===2&&category.template)cell.append(node('small','已发布 · 版本 '+category.template.version));
+        row.append(cell);
+      }
+      body.append(row);
+    }
+    table.append(columns,head,body);
+    tableBox.append(table);
+  }
+  if(emptyCategories.length){
+    const empty=node('details','','outreach-empty-categories'),list=node('ul','');
+    for(const category of emptyCategories){
+      const template=category.template;
+      list.append(node('li',category.label+' · '+(template?template.name+'，已发布 · 版本 '+template.version:'未配置发布模板')));
+    }
+    empty.append(node('summary','无合格商家的类型（'+emptyCategories.length+'）'),list);
+    tableBox.append(empty);
+  }
+  const until=review.entries.at(-1)?.account_when;
+  activityPreview.append(title,node('p','这是预览，尚未安排或发送邮件。','hint'),node('p',review.rules.start+' 开始 · 商家当地 '+review.rules.local_time+
+    ' · 每日全账户最多 20 封，本活动最多 '+review.rules.daily+' 封 · 自动拆为 '+review.batches+' 批'+
+    (until?' · 预计最后一封 '+activityClock(until)+'（台北）':'')),tableBox);
+  if(Object.keys(review.skipped).length){
+    const skipped=node('details','');skipped.append(node('summary','查看未排入的原因'),node('p',outreachNotes(review.skipped)));activityPreview.append(skipped);
+  }
+  if(review.entries.length){
+    const recipients=node('details',''),list=node('ol','');
+    recipients.append(node('summary','查看 '+review.entries.length+' 个实际收件人'));
+    for(const entry of review.entries)list.append(node('li',entry.merchant+' · '+entry.to+' · '+entry.when+' · 台北 '+activityClock(entry.account_when)));
+    recipients.append(list);activityPreview.append(recipients);
+    for(const category of review.categories.filter(part=>part.preview)){
+      const part=node('details',''),entry=category.preview;
+      part.append(node('summary',category.label+' · '+category.template.name+' 正文预览'),node('h4',entry.subject),node('pre',entry.body));
+      if(entry.html)part.append(planHtmlPreview(entry));
+      activityPreview.append(part);
+    }
+  }
+  if(review.gate){
+    const status=node('div','');
+    const gates=(review.gates?.length?review.gates:[review.gate]).map(message=>({message}));
+    feedback(status,gates,[],()=>null,{summary:'暂时无法确认发送安排',focus:false});
+    activityPreview.append(status);
+  }
+  if(review.id){
+    const confirm=node('button','确认安排','primary');confirm.type='button';confirm.disabled=Boolean(review.gate);
+    confirm.onclick=async()=>{
+      if(confirmedActivity!==review.id)return;
+      confirm.disabled=true;
+      try{
+        const receipt=await post(outreachPath,{action:'confirm',id:review.id},180000);
+        activityNote.textContent=receipt.replayed?'这份活动已确认。':'活动已确认，已安排 '+receipt.scheduled+' 封。';
+        activityPreview.replaceChildren();showOutreachIssues([]);await Promise.all([readOutreach(),readPlans()]);
+      }catch(error){showOutreachIssues([{message:error.message}]);confirm.disabled=false;}
+    };
+    activityPreview.append(confirm);
+  }
+  if(review.entries.length)focusField(title);
+}
 async function readOutreach(){
   const data=await request(outreachPath).catch(error=>error.status===404?null:Promise.reject(error));
-  if(!data){activityPanel.hidden=true;quickPanel.hidden=true;return;}
-  activityPanel.hidden=false;quickPanel.hidden=false;
-  const signature=JSON.stringify(data.activities);
+  activityPanel.hidden=!data;quickPanel.hidden=!data;
+  if(!data){advancedMail.open=true;return;}
+  outreachActivities=data.activities;
+  renderPlanGroups();
+}
+function renderPlanGroups(){
+  const manual=savedPlans.filter(plan=>!plan.schedule?.options?.activity&&!isInternalPlan(plan));
+  const signature=JSON.stringify([outreachActivities,savedPlans.map(plan=>[plan.id,plan.schedule]),[...templateNames]]);
   if(activitySignature===signature)return;
   activitySignature=signature;
-  activityRows.replaceChildren(...data.activities.map(activity=>{
-    const block=node('section','','plan-schedule'),status={active:'已确认',paused:'已暂停',cancelled:'已取消'};
-    const c=activity.counts;
-    block.append(node('strong',(activity.rules.scope.city||activity.rules.scope.state?.toUpperCase()||'所选范围')+
-      ' · 模板 v'+activity.rules.version+' · '+status[activity.status]),
-      node('p','符合资格 '+activity.eligible+' 家 · 已安排 '+activity.total+' 封 · 已发 '+(c.accepted||0)+
-        ' 封 · 失败或跳过 '+['blocked','missed','rejected','connection_failed','unknown','cancelled','paused'].reduce((a,k)=>a+(c[k]||0),0)+' 封 · 收到回复 '+activity.replies+' 条'));
-    if(activity.reason)block.append(node('p',activity.reason));
-    if(activity.next_due&&activity.status==='active')block.append(node('p','下一批预计 '+activityClock(activity.next_due)+'（台北）'));
-    if(outreachNotes(activity.reasons))block.append(node('p',outreachNotes(activity.reasons)));
-    for(const [action,label] of activity.status==='cancelled'?[]:activity.status==='active'?[['pause','暂停本活动'],['cancel','取消本活动']]:
-      [['resume','继续本活动'],['cancel','取消本活动']]){
+  for(const list of Object.values(listBodies))list.replaceChildren();
+  for(const activity of outreachActivities){
+    const status={active:'等待发送',paused:'已暂停',cancelled:'已取消',stopped:'已停止',completed:'已完成',draft:'待确认'};
+    const c=activity.counts, block=node('article','','outreach-item');
+    const label=activity.rules.scope.city||activity.rules.scope.state?.toUpperCase()||'客户联系';
+    const stateLabel=c.sending?'正在发送':c.unknown?'结果待核实':status[activity.status];
+    const info=node('div','','plan-card-info'),actionsBar=node('div','','plan-card-ops'),top=node('div','','plan-card-top');
+    const matchingPlans=savedPlans.filter(plan=>activity.batches?.includes(plan.id));
+    const configured=Object.values(activity.rules.segments||{}).map(item=>item.name).filter(Boolean);
+    const actual=matchingPlans.flatMap(plan=>planTemplateNames(plan));
+    const names=[...new Set(actual.length?actual:configured)];
+    if(!names.length&&activity.rules.version)names.push('所选已发布模板');
+    const when=activity.next_due?activityClock(activity.next_due)+'（台北）':
+      activity.rules.start?activity.rules.start+' 起 · 商家当地 '+activity.rules.local_time:'尚未安排';
+    info.append(node('strong',label+' · '+stateLabel),node('p',(activity.status==='draft'?'目标 '+activity.rules.total:activity.total)+
+      ' 家 · '+(names.join('、')||'未分配模板')+' · '+when,'plan-card-meta'));
+    top.append(info,actionsBar);
+    block.append(top);
+    const details=node('details','','plan-activity-detail');
+    details.open=activityDetailsOpen.has(activity.id);
+    details.ontoggle=()=>details.open?activityDetailsOpen.add(activity.id):activityDetailsOpen.delete(activity.id);
+    details.append(node('summary','查看详情'));
+    if(activity.status!=='draft'){
+      details.append(node('p','通过资格 '+activity.eligible+' 家 · 已安排 '+activity.total+' 封 · 已发送 '+(c.accepted||0)+
+        ' 封 · 待发送 '+(c.scheduled||0)+' 封 · 失败或跳过 '+['blocked','missed','rejected','connection_failed','unknown','cancelled'].reduce((a,k)=>a+(c[k]||0),0)+
+        ' 封 · 已回复 '+activity.replies+' 条 · 待跟进 '+activity.followup.length+' 家'));
+      if(activity.reason)details.append(node('p',activity.reason));
+      if(outreachNotes(activity.reasons))details.append(node('p',outreachNotes(activity.reasons)));
+      if(activity.batches?.length){
+        const batches=node('div','','plan-card-ops');
+        activity.batches.forEach((id,index)=>{
+          const button=node('button','查看第 '+(index+1)+' 批邮件','secondary');button.type='button';
+          button.onclick=async()=>{
+            try{await readPlans(id);planReader.scrollIntoView({block:'start'});}
+            catch(error){showPlanFeedback(error.message,true);}
+          };
+          batches.append(button);
+        });
+        details.append(batches);
+      }
+    }
+    if(c.sending||c.unknown)block.append(node('p','正在投递 '+(c.sending||0)+' 封，结果待核实 '+(c.unknown||0)+
+      ' 封。核对状态前无法取消；尚未取消任何邮件。','plan-risk'));
+    const actions={draft:[['read-draft','打开草稿'],['delete-draft','删除草稿']],
+      active:[['pause','暂停活动'],['cancel','取消并归档']],paused:[['resume','继续活动'],['cancel','取消并归档']]}[activity.status]||[];
+    for(const [action,label] of actions){
       const button=node('button',label,'secondary');button.type='button';
       button.onclick=async()=>{
-        if(action==='cancel'&&!window.confirm('取消本活动所有尚未发送的安排？'))return;
+        if(action==='cancel'&&(c.sending||c.unknown)){
+          showPlanFeedback('本次取消了 0 封。请先核对 '+(c.sending||0)+' 封正在投递和 '+(c.unknown||0)+' 封结果未知的邮件。',true,block);
+          return;
+        }
+        if(action==='cancel'&&!window.confirm('取消所有尚未执行的邮件并归档？已发送的邮件和回复会保留。'))return;
+        if(action==='delete-draft'&&!window.confirm('删除这份未确认的草稿？'))return;
         button.disabled=true;
-        try{await post(outreachPath,{action,id:activity.id});await readOutreach();}
-        catch(error){activityNote.textContent=error.message;button.disabled=false;}
+        try{
+          const result=await post(outreachPath,{action,id:activity.id});
+          if(action==='read-draft'){drawOutreachPreview(result);activityPreview.scrollIntoView({block:'start'});}
+          else{if(confirmedActivity===activity.id){activityPreview.replaceChildren();confirmedActivity=null;}
+            if(action==='cancel'&&savedPlans.some(plan=>plan.id===activePlan&&activity.batches?.includes(plan.id)))closePlanReader();
+            await Promise.all([readOutreach(),readPlans()]);
+            if(action==='cancel'){
+              const receipt=outreachActivities.find(item=>item.id===activity.id);
+              showPlanFeedback('已归档。取消 '+(receipt?.counts.cancelled||0)+' 封，已发送 '+(receipt?.counts.accepted||0)+' 封及回复已保留。');
+            }
+          }
+        }catch(error){showPlanFeedback(action==='cancel'?'本次未确认取消任何邮件。'+error.message:error.message,true,block);}
+        finally{button.disabled=false;}
       };
-      block.append(button);
+      actionsBar.append(button);
     }
-    const replyArchive=node('details',''),followed=activity.followed||[];
-    replyArchive.append(node('summary','已跟进 '+followed.length+' 家'));
-    for(const reply of [...activity.followup,...followed]){
+    for(const reply of [...activity.followup,...activity.followed]){
       const pending=activity.followup.includes(reply);
-      const line=node('p',(pending?'待跟进':'已回复')+' · '+reply.name+' · '+reply.subject+' ');
+      const line=node('p',(pending?'待跟进':'已跟进')+' · '+reply.name+' · '+reply.subject+' ');
       const open=node('button','打开商家邮件往来','secondary');
-      open.onclick=()=>{view('merchants');return openMerchant(/^\d+$/.test(reply.id)?Number(reply.id):reply.id);};
-      const done=node('button','标为已跟进','secondary');
-      done.onclick=async()=>{
-        try{await post(outreachPath,{action:'followup',id:activity.id,merchant:reply.id,count:reply.count});await readOutreach();}
-        catch(error){activityNote.textContent=error.message;}
-      };
+      open.onclick=()=>{view('merchants');return openMerchant(/^[0-9]+$/.test(reply.id)?Number(reply.id):reply.id);};
       line.append(open);
-      if(pending){line.append(done);block.append(line);}
-      else replyArchive.append(line);
+      if(pending){
+        const done=node('button','标为已跟进','secondary');
+        done.onclick=async()=>{
+          try{await post(outreachPath,{action:'followup',id:activity.id,merchant:reply.id,count:reply.count});await readOutreach();}
+          catch(error){showOutreachIssues([{message:error.message}]);}
+        };
+        line.append(done);
+      }
+      details.append(line);
     }
-    if(followed.length)block.append(replyArchive);
-    return block;
-  }));
+    if(activity.status!=='draft')block.append(details);
+    listBodies[activity.status==='draft'?'draft':actions.length?'active':'history'].append(block);
+  }
+  for(const plan of manual){
+    const states=plan.schedule?.entries||[];
+    const unresolved=states.some(e=>['scheduled','sending','unknown','paused','missed'].includes(e.status));
+    const recorded=Boolean(plan.schedule)||plan.entries.some(entry=>entry.receipt);
+    const group=unresolved?'active':recorded?'history':'draft';
+    const card=manualPlanCard(plan);
+    card.dataset.planId=plan.id;
+    listBodies[group].append(card);
+  }
+  for(const [key,body] of Object.entries(listBodies))if(!body.childElementCount)
+    body.append(node('p',{active:'当前没有进行中的活动。',draft:'暂无草稿。',history:'暂无客户活动历史。'}[key],'empty'));
+  historySearch.oninput();
 }
-activityForm.oninput=()=>{confirmedActivity=null;activityPreview.replaceChildren();};
-activityPanel.addEventListener('toggle',()=>{if(activityPanel.open)readOutreach().catch(error=>{activityNote.textContent=error.message;});});
+activityForm.oninput=()=>{
+  sessionStorage.setItem('rokt-customer-draft-fields',JSON.stringify(Object.fromEntries(Object.entries(outreachInputs)
+    .map(([key,field])=>[key,field.type==='checkbox'?field.checked:field.value]))));
+  confirmedActivity=null;activityPreview.replaceChildren();
+  outreachTemplateLabel.hidden=outreachMode.value!=='single';
+};
 setInterval(()=>{
-  if(activityPanel.open&&!el('view-plans').hidden)readOutreach().catch(error=>{activityNote.textContent=error.message;});
+  if(!el('view-plans').hidden)readOutreach().catch(error=>{activityNote.textContent=error.message;});
 },15000);
 activityForm.onsubmit=async event=>{
-  event.preventDefault();activityPreview.replaceChildren();activityNote.textContent='正在核对活动范围和现有资格门禁…';
+  event.preventDefault();activityPreview.replaceChildren();
+  const issues=[];
+  if(!outreachTotal.checkValidity()||!Number.isInteger(Number(outreachTotal.value)))issues.push({target:'total',message:'请输入 1–1000 家的联系目标。'});
+  if(!outreachStart.value)issues.push({target:'start',message:'请选择开始日期。'});
+  if(!outreachTime.value||!outreachTime.checkValidity())issues.push({target:'local_time',message:'请选择 09:00 至 16:59 的商家当地时间。'});
+  if(outreachMode.value==='single'&&!outreachTemplate.value)issues.push({target:'version',message:'请选择已发布的邮件模板。'});
+  if(!Number.isInteger(Number(outreachDaily.value))||Number(outreachDaily.value)<1||Number(outreachDaily.value)>20)issues.push({target:'daily',message:'每日最多安排 1–20 封。'});
+  showOutreachIssues(issues);
+  if(issues.length)return;
+  activityNote.textContent='正在核对商家、模板及发送时间…';
   outreachReview.disabled=true;
   try{
-    const publishedOutreachVersion=Number(outreachTemplate.value);
-    if(!publishedOutreachVersion)throw new Error('请先在邮件模板中发布使用版本。');
-    const rules={scope:{state:outreachState.value,city:outreachCity.value,industry:outreachIndustry.value,
-      email:outreachEmail.value,filter:outreachEligibility.value},version:publishedOutreachVersion,product:outreachProduct.value,
+    const rules={scope:{state:outreachState.value,city:outreachCity.value,industry:outreachIndustry.value,email:outreachEmail.value},
+      version:outreachTemplate.value?Number(outreachTemplate.value):null,mode:outreachMode.value,product:outreachProduct.value,
       total:Number(outreachTotal.value),daily:Number(outreachDaily.value),start:outreachStart.value,end:outreachEnd.value,
-      local_time:outreachTime.value,account_zone:outreachZone.value,include_new:outreachDynamic.checked};
-    const review=await post(outreachPath,{action:'review',rules},180000);
-    confirmedActivity=review.id;
-    activityNote.textContent='当前 '+review.eligible+' 家通过资格及时间核对，预计安排 '+review.entries.length+' 封。'+
-      (review.gate?' 当前发送门禁 · '+review.gate+'。':'')+(outreachNotes(review.skipped)?' '+outreachNotes(review.skipped):'');
-    const list=node('ul','');
-    for(const entry of review.entries)list.append(node('li',entry.merchant+' · '+entry.to+' · '+entry.when+'（'+entry.zone+'） · 台北 '+activityClock(entry.account_when)));
-    activityPreview.append(node('p','模板 v'+rules.version+' · 每日最多 '+rules.daily+' 封 · 活动总上限 '+rules.total+
-      ' 封 · '+rules.start+' 至 '+rules.end+'（商家当地日期） · '+(rules.include_new?'允许新核实商家加入':'本次对象已固定')),list);
-    if(review.id){
-      const confirm=node('button','一次确认活动规则和范围','primary');confirm.type='button';
-      confirm.onclick=async()=>{
-        if(confirmedActivity!==review.id)return;
-        confirm.disabled=true;
-        try{
-          const receipt=await post(outreachPath,{action:'confirm',id:review.id},180000);
-          activityNote.textContent=receipt.replayed?'这份活动已确认。':'活动已确认，已安排 '+receipt.scheduled+' 封。'+outreachNotes(receipt.skipped);
-          activityPreview.replaceChildren();await Promise.all([readOutreach(),readPlans()]);
-        }catch(error){activityNote.textContent=error.message;confirm.disabled=false;}
-      };
-      activityPreview.append(confirm);
-    }
-  }catch(error){activityNote.textContent=error.message;}finally{outreachReview.disabled=false;}
+      local_time:outreachTime.value,include_new:outreachDynamic.checked,
+      allocation:Object.fromEntries(Object.entries(allocations).filter(([,field])=>field.value!=='').map(([key,field])=>[key,Number(field.value)]))};
+    drawOutreachPreview(await post(outreachPath,{action:'review-categories',rules},180000));
+    await readOutreach();
+  }catch(error){activityNote.textContent='';showOutreachIssues([{message:error.message}]);}
+  finally{outreachReview.disabled=false;}
 };
 function scheduleControls(){
   scheduleBar.hidden=!scheduleStatus;
@@ -1191,19 +1449,6 @@ function scheduleForm(plan){
   const editable=plan.entries.filter((_,index)=>!states.length||states.some(e=>e.position===index&&['scheduled','missed','cancelled','blocked','paused'].includes(e.status)));
   const section=document.createElement('section');
   section.className='plan-schedule';
-  if(states.some(e=>['scheduled','missed'].includes(e.status))){
-    const cancel=node('button','取消尚未执行的邮件','secondary');
-    cancel.onclick=async()=>{
-      if(!window.confirm('取消此计划中尚未执行的邮件？'))return;
-      cancel.disabled=true;
-      try {
-        await post(schedulePath,{action:'cancel',id:plan.id,revision:plan.schedule.revision});
-        await readPlans(plan.id);
-        el('mail-msg').textContent='尚未执行的邮件已取消。';
-      }catch(error){operationError(cancel,error);cancel.disabled=false;}
-    };
-    section.append(cancel,node('p','在下方修改时间，核对并重新确认后生效。改正文或收件人前，先取消原计划并生成新计划。'));
-  }
   if(!editable.length||states.some(e=>e.status==='sending'))return section;
   if(editable[0].merchant_id==='internal-mail-test'&&editable[0].receipt&&!previous)return section;
   const form=document.createElement('form'), dates=document.createElement('div'), result=node('div',''), issuesPanel=node('div','');
@@ -1250,7 +1495,7 @@ function scheduleForm(plan){
     if(issue.target==='template-publish')return {run:()=>openTemplateField('template-publish'),label:'去发布模板'};
     if(issue.target==='merchant'&&issue.merchant!=null)
       return {label:'查看商家资料',run:()=>openMerchant(issue.merchant).catch(error=>operationError(review,error))};
-    if(issue.target==='mail-state')return {label:'查看发送状态',run:()=>focusField(el('plans').parentElement.querySelector('h2'))};
+    if(issue.target==='mail-state')return {label:'查看发送状态',run:()=>focusField(heading.querySelector('h2'))};
     return null;
   };
   const checkedKey=draftKey+'-checked';
@@ -1313,7 +1558,7 @@ function scheduleForm(plan){
           await post(schedulePath,{action:'confirm',approval:preview.approval,...data});
           sessionStorage.removeItem(draftKey);sessionStorage.removeItem(checkedKey);
           await readPlans(plan.id);
-          el('mail-msg').textContent='本批邮件已确认。';
+          showPlanFeedback('本批邮件已确认。');
         }catch(error){feedback(issuesPanel,[{message:error.message}],[],locate);confirm.disabled=false;}
       };
       result.append(confirm);
@@ -1327,44 +1572,165 @@ function scheduleForm(plan){
   return section;
 }
 let planFeedbackLifetime=new AbortController();
+function isInternalPlan(plan){
+  return plan.entries.some(entry=>entry.merchant_id==='internal-mail-test');
+}
+function planTemplateNames(plan){
+  return [...new Set(plan.entries.map(entry=>templateNames.get(entry.template_id||String(entry.template||'').split('@')[0])||entry.template||'模板未记录'))];
+}
+function planTitle(plan){
+  return [...new Set(plan.entries.map(entry=>entry.city).filter(Boolean))].join('、')||'邮件计划';
+}
+function planStatus(plan){
+  const states=new Set((plan.schedule?.entries||[]).map(entry=>entry.status));
+  if(states.has('sending'))return '正在发送';
+  if(states.has('unknown'))return '结果待核实';
+  if(states.has('scheduled'))return '等待发送';
+  if(states.has('paused'))return '已暂停';
+  if(states.has('missed'))return '等待重新安排';
+  if(states.has('cancelled'))return states.has('accepted')?'已停止':'已取消';
+  if(states.has('accepted')||plan.entries.some(entry=>entry.receipt?.state==='sent'))return '已完成';
+  return states.size?'发送已结束':'预览待确认';
+}
+function showPlanFeedback(message,error=false,card=null){
+  let target=planFeedback;
+  if(card?.isConnected){
+    target=card.querySelector('.plan-action-feedback')||node('p','','plan-action-feedback');
+    card.append(target);
+    target.setAttribute('role','status');
+  }
+  target.classList.toggle('plan-risk',error);
+  target.textContent=message;
+}
+function planPrimaryActions(plan,container,card){
+  if(plan.schedule?.options?.activity||!scheduleStatus)return;
+  const states=plan.schedule?.entries||[];
+  const customerDraft=!plan.schedule&&!isInternalPlan(plan)&&!plan.entries.some(entry=>entry.receipt);
+  if(states.some(entry=>['scheduled','missed'].includes(entry.status))){
+    const cancel=node('button','取消并归档','secondary');
+    cancel.type='button';
+    cancel.onclick=async()=>{
+      const sending=states.filter(entry=>entry.status==='sending').length;
+      const unknown=states.filter(entry=>entry.status==='unknown').length;
+      if(sending||unknown){
+        showPlanFeedback('本次取消了 0 封。请先核对 '+sending+' 封正在投递和 '+unknown+' 封结果未知的邮件。',true,card);
+        return;
+      }
+      if(!window.confirm('取消此计划中尚未执行的邮件并归档？'))return;
+      cancel.disabled=true;
+      try{
+        const receipt=await post(schedulePath,{action:'cancel',id:plan.id,revision:plan.schedule.revision});
+        if(activePlan===plan.id)closePlanReader();
+        await readPlans();
+        showPlanFeedback(receipt.cancelled
+          ?'已归档。取消 '+receipt.cancelled+' 封，已发送的邮件和回复已保留。'
+          :'本次取消了 0 封，已刷新状态，请查看最新回执。',!receipt.cancelled);
+      }catch(error){showPlanFeedback('本次未确认取消任何邮件。'+error.message,true,card);cancel.disabled=false;}
+    };
+    container.append(cancel);
+  }
+  if(customerDraft){
+    const remove=node('button','删除草稿','secondary');remove.type='button';
+    remove.onclick=async()=>{
+      if(!window.confirm('删除这份尚未安排的草稿？'))return;
+      remove.disabled=true;
+      try{
+        await post('/api/mail-plans',{action:'delete-draft',id:plan.id});
+        if(activePlan===plan.id)closePlanReader();
+        await readPlans();
+        showPlanFeedback('草稿已删除。');
+      }catch(error){showPlanFeedback(error.message,true,card);remove.disabled=false;}
+    };
+    container.append(remove);
+  }
+}
+function manualPlanCard(plan){
+  const card=node('article','','outreach-item'),top=node('div','','plan-card-top');
+  const info=node('div','','plan-card-info'),ops=node('div','','plan-card-ops');
+  const states=plan.schedule?.entries||[];
+  const due=states.find(entry=>['scheduled','missed','paused'].includes(entry.status));
+  info.append(node('strong',planTitle(plan)+' · '+planStatus(plan)),
+    node('p',plan.entries.length+' 家 · '+planTemplateNames(plan).join('、')+' · '+(due?.local_time||(!plan.schedule?'尚未安排':states[0]?.local_time||'暂无时间')),'plan-card-meta'));
+  const open=node('button','查看详情','secondary');open.type='button';open.dataset.id=plan.id;
+  open.onclick=()=>{displayPlan(plan);planReader.scrollIntoView({block:'start'});};
+  ops.append(open);planPrimaryActions(plan,ops,card);
+  top.append(info,ops);card.append(top);
+  if(states.some(entry=>['sending','unknown'].includes(entry.status)))
+    card.append(node('p','仍有邮件正在投递或结果待核实。请先核对回执；尚未取消任何邮件。','plan-risk'));
+  return card;
+}
+function closePlanReader(){
+  planFeedbackLifetime.abort();
+  activePlan='';selectedMessage=null;
+  sessionStorage.removeItem('rokt-open-mail-plan');
+  planReader.hidden=true;el('mail-preview').replaceChildren();
+}
 function displayPlan(plan){
   planFeedbackLifetime.abort();planFeedbackLifetime=new AbortController();
-  activePlan=plan.id;
+  if(activePlan!==plan.id)selectedMessage=null;
+  activePlan=plan.id;planReader.hidden=false;
   sessionStorage.setItem('rokt-open-mail-plan',plan.id);
-  el('mail-preview').replaceChildren(...plan.entries.map((e,position)=>{
-    const article=document.createElement('article');article.append(node('p',e.city+' · '+e.merchant),node('p','收件人 '+e.to),node('p','模板版本 · '+e.template),node('h3',e.subject),node('pre',e.body));
-    if(e.html)article.append(planHtmlPreview(e));
-    const receipt=e.receipt;
-    if(receipt)article.append(node('p',receiptLabel(receipt)+(receipt.smtp_code?' · SMTP '+receipt.smtp_code:'')));
-    const scheduled=plan.schedule?.entries.find(entry=>entry.position===position);
-    if(scheduled){
-      article.append(node('p',receiptLabel({...scheduled,state:scheduled.status})+(scheduled.smtp_code?' · SMTP '+scheduled.smtp_code:'')),
-        node('p','我的时间 '+scheduled.local_time+(scheduled.zone?' · '+scheduled.zone+' '+scheduled.merchant_time:'')));
-      if(scheduled.reason)article.append(node('p',scheduled.reason));
-    }
-    const details=node('button','打开商家邮件往来','secondary');
-    details.type='button';
-    details.onclick=()=>openMerchant(e.merchant_id);
-    article.append(details);
-    if(e.merchant_id==='internal-mail-test'&&(receipt||(!scheduled&&!scheduleStatus))){
+  const host=el('mail-preview');
+  const title=node('div','','plan-card-top'),info=node('div','','plan-card-info'),ops=node('div','','plan-card-ops');
+  info.append(node('h2',planTitle(plan)+' · '+planStatus(plan)),
+    node('p',plan.entries.length+' 家 · '+planTemplateNames(plan).join('、'),'plan-card-meta'));
+  const close=node('button','关闭详情','secondary');close.type='button';close.onclick=closePlanReader;
+  planPrimaryActions(plan,ops,host);ops.append(close);title.append(info,ops);
+  const list=node('div','','plan-message-list'),preview=node('div','','plan-message-preview');
+  function showMessage(position){
+    selectedMessage=position;
+    preview.replaceChildren();
+    const entry=position===null?null:plan.entries[position];
+    if(!entry)return;
+    const article=node('article','');
+    article.append(node('h3',entry.subject),node('p','收件人 '+entry.to),node('pre',entry.body));
+    if(entry.html)article.append(planHtmlPreview(entry));
+    const detail=node('button','打开商家邮件往来','secondary');
+    detail.type='button';detail.onclick=()=>openMerchant(entry.merchant_id);
+    article.append(detail);
+    if(entry.merchant_id==='internal-mail-test'&&(entry.receipt||(!plan.schedule&&!scheduleStatus))){
+      const receipt=entry.receipt;
       const action=node('button',receipt?'核对原计划回执':'确认并发送内部测试','secondary');
       action.type='button';
       action.onclick=async()=>{
-        if(!receipt&&!window.confirm('仅向 '+e.to+' 发送内部测试邮件，模板 '+e.template+'。确定发送？'))return;
+        if(!receipt&&!window.confirm('仅向 '+entry.to+' 发送内部测试邮件，模板 '+entry.template+'。确定发送？'))return;
         action.disabled=true;
         try{
           const result=await post('/api/mail-plan-send',{id:plan.id,confirmed:true});
           await readPlans(plan.id);
-          el('mail-msg').textContent=receiptLabel(result)+(result.replayed?' · 已读回原回执':'');
-        }catch(error){el('mail-msg').textContent=error.message;}
+          showPlanFeedback(receiptLabel(result)+(result.replayed?' · 已读回原回执':''));
+        }catch(error){showPlanFeedback(error.message,true,host);}
         finally{action.disabled=false;}
       };
       article.append(action);
     }
-    return article;
-  }));
-  if(scheduleStatus)el('mail-preview').append(scheduleForm(plan));
-  [...el('plans').children].forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.id===plan.id)));
+    preview.append(article);
+  }
+  const states=new Map((plan.schedule?.entries||[]).map(entry=>[entry.position,entry]));
+  plan.entries.forEach((entry,index)=>{
+    const state=states.get(index);
+    const receipt=entry.receipt||state&&{...state,state:state.status};
+    const row=node('div','','plan-message-row'),meta=node('div','');
+    meta.append(node('strong',entry.merchant),node('p',entry.to+' · '+(receipt?receiptLabel(receipt):'预览待确认')+
+      (state?.local_time?' · '+state.local_time:'')+' · '+entry.template,'plan-card-meta'));
+    if(state?.reason)meta.append(node('p',state.reason,'plan-card-meta'));
+    const button=node('button','预览邮件','secondary');button.type='button';
+    button.setAttribute('aria-label','预览邮件 · '+entry.merchant);
+    button.onclick=()=>{
+      showMessage(selectedMessage===index?null:index);
+      list.querySelectorAll('button').forEach((item,i)=>item.setAttribute('aria-expanded',String(i===selectedMessage)));
+    };
+    button.setAttribute('aria-expanded',String(index===selectedMessage));
+    row.append(meta,button);list.append(row);
+  });
+  host.replaceChildren(title,list,preview);
+  if(selectedMessage!==null)showMessage(selectedMessage);
+  if(scheduleStatus&&!plan.schedule?.options?.activity){
+    const settings=node('details','','plan-settings');
+    settings.open=!plan.schedule;
+    settings.append(node('summary',plan.schedule?'查看或修改发送时间':'设置发送时间'),scheduleForm(plan));
+    host.append(settings);
+  }
 }
 function overviewMailStatus(status,plans){
   if(!integrated)return;
@@ -1394,24 +1760,20 @@ async function readPlans(openId){
   if(internalPlan.hidden)request('/api/merchant-record/internal-mail-test').then(record=>{
     internalPlan.hidden=internalDraft.hidden=record.internal_test!==true;
   }).catch(()=>{});
-  el('plans').replaceChildren(...plans.map(plan=>{
-    const states=new Set((plan.schedule?.entries||[]).map(entry=>entry.status));
-    let label='预览待确认';
-    if(states.size>1)label='查看各封状态';
-    else if(states.size===1){
-      const [state]=states;
-      label={scheduled:'已预约',sending:'发送中',missed:'已错过',unknown:'结果待核实',accepted:'已发送',
-        cancelled:'已取消',blocked:'发送受阻',paused:'已暂停',rejected:'发送被拒',connection_failed:'连接失败'}[state]||'查看邮件状态';
-    }
-    const b=node('button',plan.entries.length+' 封'+label+' · '+[...new Set(plan.entries.map(e=>e.city))].join('、'));
-    b.dataset.id=plan.id;
-    b.append(node('small',new Date(plan.created.replace(' ','T')+'Z').toLocaleString('zh-CN',{timeZone:'Asia/Taipei',hour12:false})+' 台北时间'));
-    b.onclick=()=>displayPlan(plan);
-    return b;
-  }));
-  const plan=plans.find(p=>p.id===(openId||activePlan))||plans[0];
+  savedPlans=plans;
+  renderPlanGroups();
+  const qa=node('details','');
+  qa.append(node('summary','内部测试记录'));
+  for(const plan of plans.filter(isInternalPlan)){
+    const open=node('button',plan.entries.length+' 封 · '+planStatus(plan),'secondary');
+    open.type='button';open.dataset.id=plan.id;
+    open.onclick=()=>{displayPlan(plan);planReader.scrollIntoView({block:'start'});};
+    qa.append(open);
+  }
+  el('plans').replaceChildren(qa);
+  const plan=plans.find(item=>item.id===(openId||activePlan));
   if(plan)displayPlan(plan);
-  else{el('plans').append(node('p','尚无计划预览','empty'));el('mail-preview').replaceChildren(node('p','在商家管理勾选商家，补齐邮箱后生成邮件预览。','empty'));}
+  else if(activePlan)closePlanReader();
 }
 el('build-plan').onclick=async()=>{
   if(building)return;
@@ -1452,6 +1814,9 @@ async function refresh(force=false){
         .then(([status,plans])=>{if(reading===plansRead)overviewMailStatus(status,plans);});
     }
     const queue=await request('/api/queue');runs=queue.runs;mapsQueuePaused=queue.maps_queue_paused===true;mapsQueueHead=queue.maps_queue_head||null;mapsBatch=queue.maps_batch||null;
+    if(mapSafeSkipSupported!==(queue.maps_safe_skip_supported===true)){
+      mapSafeSkipSupported=queue.maps_safe_skip_supported===true;renderDraft();
+    }
     if(integrated)document.dispatchEvent(new CustomEvent('rokt-queue-updated',{
       detail:{runs,head:mapsQueueHead,batch:mapsBatch,paused:mapsQueuePaused,pauseReason:queue.maps_pause_reason}
     }));
@@ -1487,7 +1852,7 @@ window.roktWorkbench={
   el('places').replaceChildren(...catalog.map(p=>{const o=document.createElement('option');o.value=p.name;return o;}));
   const pending=JSON.parse(sessionStorage.getItem(pendingKey));if(pending)collectionSource=pending.source||'seattle_active_licenses';
   draft=loadDraft();
-  if(pending){draft=pending.place_ids.map(id=>catalog.find(p=>p.id===id)).filter(Boolean);if(collectionSource==='browser_maps')collectionLimit=validCollectionLimit(pending.limit_per_query)?Number(pending.limit_per_query):5;}
+  if(pending){draft=pending.place_ids.map(id=>catalog.find(p=>p.id===id)).filter(Boolean);if(collectionSource==='browser_maps'){collectionLimit=validCollectionLimit(pending.limit_per_query)?Number(pending.limit_per_query):5;safeSkip=pending.safe_skip===true;}}
   if(collectionSource==='browser_maps')el('auto-require').checked=false;
   renderSelection();renderDraft();view(['merchants','collection','plans'].includes(workspaceParams.get('view'))?workspaceParams.get('view'):['merchants','collection','plans'].includes(sessionStorage.getItem('rokt-view'))?sessionStorage.getItem('rokt-view'):'merchants');await refresh();setInterval(()=>refresh(),1500);
 }catch(e){el('global-message').textContent=e.message;}})();

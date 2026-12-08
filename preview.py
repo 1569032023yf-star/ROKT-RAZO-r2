@@ -180,7 +180,10 @@ def preview_handler(dashboard, tasks, enrichment=None, maps=None):
             if path=='/api/mail-schedule':
                 if not self.trusted():
                     return self.send(403,{'error':'需要本机会话'})
-                return self.send(200,scheduler.status())
+                try:
+                    return self.send(200,scheduler.status())
+                except sqlite3.OperationalError:
+                    return self.send(503,{'error':'邮件状态暂时无法读取，请刷新后再试。'})
             if path=='/api/mail-outreach' and outreach:
                 if not self.trusted():
                     return self.send(403,{'error':'需要本机会话'})

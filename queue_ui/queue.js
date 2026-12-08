@@ -115,9 +115,11 @@ const post=(path,data,timeout)=>request(path,{method:'POST',headers:{'Content-Ty
 function openTemplateField(id){
   sessionStorage.setItem('rokt-return-to-plan',integrated?'root':'workbench');
   if(!integrated){location.assign('/#'+id);return;}
+  if(id==='template-mailing-address')window.history.replaceState(null,'','#template-mailing-address');
   document.querySelector('.nav[data-view="templates"]')?.click();
   document.dispatchEvent(new CustomEvent('rokt-template-focus',{detail:id}));
-  focusField(document.getElementById(id));
+  const target=document.getElementById(id);
+  focusField(id==='template-mailing-address'?target?.querySelector('summary'):target);
 }
 function view(name){
   if(name==='plans'&&chosen.size)advancedMail.open=true;
@@ -1260,7 +1262,9 @@ function drawOutreachPreview(review){
   if(review.gate){
     const status=node('div','');
     const gates=(review.gates?.length?review.gates:[review.gate]).map(message=>({message}));
-    feedback(status,gates,[],()=>null,{summary:'暂时无法确认发送安排',focus:false});
+    feedback(status,gates,[],issue=>issue.message.includes('公司邮寄地址')||issue.message.includes('公司真实邮寄地址')
+      ?{label:'设置公司邮寄地址',run:()=>openTemplateField('template-mailing-address')}:null,
+      {summary:'暂时无法确认发送安排',focus:false});
     activityPreview.append(status);
   }
   if(review.id){
@@ -1441,6 +1445,11 @@ function scheduleControls(){
   };
   const status=scheduleStatus.worker_error?'执行器异常':scheduleStatus.worker_running?'执行器在线':'执行器未运行';
   scheduleBar.replaceChildren(node('p',status+' · '+(scheduleStatus.paused?'邮件发送已暂停':'邮件发送未暂停')),pause,refresh);
+  if(scheduleStatus.customer_mode&&scheduleStatus.customer_authorized&&scheduleStatus.company_mailing_address_configured===false){
+    const settings=node('button','设置公司邮寄地址','secondary');
+    settings.type='button';settings.onclick=()=>openTemplateField('template-mailing-address');
+    scheduleBar.append(node('p','正式发送已授权。美国客户商业邮件等待配置公司邮寄地址。'),settings);
+  }
 }
 function scheduleForm(plan){
   if(plan.schedule?.options?.activity)return node('p','由自动发信活动管理，在活动中统一暂停或取消。','run-explanation');
@@ -1492,6 +1501,7 @@ function scheduleForm(plan){
       issue.target==='recipient-zone'?zones.find(([key])=>key===String(issue.merchant))?.[1]:null;
     if(field)return {direct:true,run:()=>focusField(field)};
     if(issue.target==='template-body')return {run:()=>openTemplateField('template-html'),label:'去修改模板'};
+    if(issue.target==='template-mailing-address')return {run:()=>openTemplateField('template-mailing-address'),label:'设置公司邮寄地址'};
     if(issue.target==='template-publish')return {run:()=>openTemplateField('template-publish'),label:'去发布模板'};
     if(issue.target==='merchant'&&issue.merchant!=null)
       return {label:'查看商家资料',run:()=>openMerchant(issue.merchant).catch(error=>operationError(review,error))};

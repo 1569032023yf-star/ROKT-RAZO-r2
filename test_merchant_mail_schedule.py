@@ -16,7 +16,7 @@ from inventory_tasks import InventoryTasks
 from mail_preview import MailPreview
 from merchant_enrichment import assess
 from merchant_mail_plans import prepare_internal, TEST_RECIPIENT, TEST_MERCHANT
-from merchant_mail_schedule import GRACE_SECONDS, VERIFIED_MAPS_LEAD, Schedule, now, stamp, wall_time
+from merchant_mail_schedule import GRACE_SECONDS, RECONTACT_SECONDS, VERIFIED_MAPS_LEAD, Schedule, now, stamp, wall_time
 
 
 class MerchantMailScheduleTests(unittest.TestCase):
@@ -26,6 +26,7 @@ class MerchantMailScheduleTests(unittest.TestCase):
         self.mail=MailPreview(tasks.path,store=self.root/'store')
         self.settings={**PROFILE,'BD_SMTP_PASS':'fixture','BD_IMAP_PASS':'fixture','BD_TEST_MODE':'false'}
         self.scheduler=Schedule(self.mail,lambda:self.settings)
+        templates.save_mailing_address(self.mail.store,{'address':'42 Fixture Road\nTaipei, Taiwan','confirmed':True})
         self.datetime=wall_time('2026-12-05T10:30','America/Los_Angeles','')
         self.clock=self.enterContext(patch('merchant_mail_schedule.now',return_value=self.datetime-4*3600))
         self.smtp_factory=self.enterContext(patch.object(template_qa.smtplib,'SMTP_SSL'))
@@ -40,17 +41,18 @@ class MerchantMailScheduleTests(unittest.TestCase):
 
     def merchant(self, merchant, lead, recipient, zone='America/Los_Angeles'):
         with closing(self.mail.connect()) as db, db:
-            db.execute('''INSERT INTO leads(id,store_name,email,status,manual_verified_at,manual_email_source_url,
-              recipient_timezone,timezone_status) VALUES(?, ?, ?, 'approved_manual_send','evidence-date','https://example.invalid',?,'RESOLVED')''',
+            db.execute('''INSERT INTO leads(id,store_name,email,state,status,manual_verified_at,manual_email_source_url,
+              recipient_timezone,timezone_status) VALUES(?, ?, ?, 'WA', 'approved_manual_send','evidence-date','https://example.invalid',?,'RESOLVED')''',
               (lead,'Shop '+str(merchant),recipient,zone))
             db.execute('''INSERT INTO retail_city_queue(id,city,state,priority,timezone) VALUES (?,?,'WA',1,?)''',
                        (merchant,'City '+str(merchant),zone))
             db.execute('''INSERT INTO lead_discovery_results(id,active_city_id,business_name,provider,place_id,
                         linked_lead_id,discovered_at,last_seen_at)
                 VALUES(?,?,?,'mock',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)''',(merchant,merchant,'Shop '+str(merchant),str(merchant),lead))
-        return dict(merchant_id=merchant,to=recipient,merchant='Shop '+str(merchant),city='City '+str(merchant),version=1,
+        entry = dict(merchant_id=merchant,to=recipient,merchant='Shop '+str(merchant),city='City '+str(merchant),version=1,
                     template='test-template@1',template_id='test-template',generated_at='2026-12-01T00:00:00+00:00',
                     asset_ids=[],subject='Frozen subject',body='Frozen text',html='<p>Frozen HTML</p>')
+        return templates.freeze_customer_address(self.mail.store,entry,{'state':'WA'})
 
     def plan(self, *entries):
         key=str(uuid4())
@@ -101,6 +103,7 @@ class MerchantMailScheduleTests(unittest.TestCase):
             lead, = db.execute('SELECT id,send_eligibility,auto_sendable,manual_sendable FROM leads').fetchall()
             self.assertEqual(tuple(lead)[1:],(VERIFIED_MAPS_LEAD,0,0))
             self.assertEqual(db.execute('SELECT linked_lead_id FROM lead_discovery_results WHERE id=1').fetchone()[0],lead['id'])
+
             self.assertEqual(db.execute('SELECT count(*) FROM dashboard_mail_dispatch').fetchone()[0],0)
             self.assertEqual(db.execute('SELECT count(*) FROM send_log').fetchone()[0],0)
         self.settings['BD_TEST_MODE'] = 'false'
@@ -110,6 +113,35 @@ class MerchantMailScheduleTests(unittest.TestCase):
         self.scheduler.tick()
         self.assertEqual(self.scheduler.records(1)[0]['state'],'blocked')
         self.smtp_factory.assert_not_called()
+
+    def test_maps_verified_retail_label_does_not_require_name_keywords(self):
+        _, entry, item = self.verified_map_draft()
+        name = 'Hidden Gem Fixture'
+        item['result']['matched_business_name'] = name
+        with closing(self.mail.connect()) as db:
+            db.execute("UPDATE lead_discovery_results SET business_name=?,primary_type='Souvenir store' WHERE id=1", (name,))
+            self.assertEqual(self.scheduler._verified_candidate(db,1,entry['to'])['store_name'],name)
+            db.execute('UPDATE lead_discovery_results SET raw_payload_json=? WHERE id=1',
+                       (json.dumps(dict(source_url_verified=True,city_match='matched',types=['restaurant'])),))
+            with self.assertRaisesRegex(ValueError,'目标行业'):
+                self.scheduler._verified_candidate(db,1,entry['to'])
+
+    def test_saved_map_evidence_can_confirm_but_not_replace_edited_contact(self):
+        _, entry, _ = self.verified_map_draft()
+        from merchant_workspace import with_public_contact
+        item = self.scheduler.enrichment.snapshot(merchant_id=1)['items'][0]
+        with closing(self.mail.connect()) as db:
+            contact = self.mail.contact(db,1)
+        saved = {**contact,'version':2,'email':entry['to'].upper(),'notes':'manual note','enrichment':item}
+        projected = with_public_contact(saved)
+        self.assertTrue(projected['public_email_saved'])
+        self.assertEqual((projected['email'],projected['website'],projected['notes']),
+                         (saved['email'],saved['website'],saved['notes']))
+        for change in ({'email':'other@example.invalid'}, {'website':'https://other.example.invalid/'},
+                       {'email':''}, {'phone':'509-555-9999'}):
+            with self.subTest(change=change):
+                changed = {**saved,**change}
+                self.assertEqual(with_public_contact(changed),changed)
 
     def test_mailing_address_placeholder_blocks_review_and_existing_schedule(self):
         entry = self.merchant(1,21,'shop@example.invalid')
@@ -128,6 +160,25 @@ class MerchantMailScheduleTests(unittest.TestCase):
             state, reason = db.execute('SELECT status,reason FROM dashboard_mail_dispatch WHERE plan_id=?',(key,)).fetchone()
         self.assertEqual(state,'blocked')
         self.assertIn('公司实际邮寄地址',reason)
+        self.smtp_factory.assert_not_called()
+
+    def test_address_cleared_or_changed_after_confirmation_blocks_smtp(self):
+        for merchant,address,expected in [(1,'','尚未配置'),(2,'54 Different Road\nTaipei, Taiwan','重新生成')]:
+            with self.subTest(address=address):
+                entry=self.merchant(merchant,merchant+20,f'shop{merchant}@example.invalid')
+                key=self.plan(entry)
+                self.confirm(self.request(key))
+                templates.save_mailing_address(self.mail.store,{'address':address,'confirmed':True})
+                self.clock.return_value=self.datetime
+                self.scheduler.tick()
+                with closing(self.mail.connect()) as db:
+                    state, reason, snapshot = db.execute(
+                        'SELECT status,reason,snapshot FROM dashboard_mail_dispatch WHERE plan_id=?',(key,)).fetchone()
+                self.assertEqual(state,'blocked')
+                self.assertIn(expected,reason)
+                self.assertEqual(json.loads(snapshot),entry)
+                templates.save_mailing_address(self.mail.store,{'address':'42 Fixture Road\nTaipei, Taiwan','confirmed':True})
+                self.clock.return_value=self.datetime-4*3600
         self.smtp_factory.assert_not_called()
 
     def test_email_alone_suppression_and_conflicting_history_cannot_link(self):
@@ -152,6 +203,23 @@ class MerchantMailScheduleTests(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT linked_lead_id FROM lead_discovery_results WHERE id=1').fetchone()[0])
             self.assertEqual(db.execute('SELECT count(*) FROM leads').fetchone()[0],1)
         self.smtp_factory.assert_not_called()
+
+    def test_recontact_cooldown_and_protections(self):
+        entry = self.merchant(1,21,'shop@example.com')
+        with closing(self.mail.connect()) as db, db:
+            db.execute("INSERT INTO send_log(lead_id,email,status,sent_at) VALUES(21,?,'sent',?)",
+                       (entry['to'],stamp(self.clock.return_value-RECONTACT_SECONDS+1)))
+            with self.assertRaisesRegex(ValueError,'未满 60 天'):
+                self.scheduler._customer(db,1,entry['to'],'new-plan')
+            db.execute('UPDATE send_log SET sent_at=?',(stamp(self.clock.return_value-RECONTACT_SECONDS),))
+            self.assertEqual(self.scheduler._customer(db,1,entry['to'],'new-plan')['id'],21)
+            db.execute("INSERT INTO reply_log(lead_id,email) VALUES(21,?)",(entry['to'],))
+            with self.assertRaisesRegex(ValueError,'已有客户回复'):
+                self.scheduler._customer(db,1,entry['to'],'new-plan')
+            db.execute('DELETE FROM reply_log')
+            db.execute('INSERT INTO suppression_list(email) VALUES(?)',(entry['to'],))
+            with self.assertRaisesRegex(ValueError,'禁联'):
+                self.scheduler._customer(db,1,entry['to'],'new-plan')
 
     def test_timezone_gap_overlap_and_crossing_date(self):
         with self.assertRaisesRegex(ValueError,'不存在'):
@@ -203,7 +271,9 @@ class MerchantMailScheduleTests(unittest.TestCase):
         self.assertEqual(self.smtp.data.call_count,2)
         message=BytesParser(policy=policy.default).parsebytes(self.smtp.data.call_args.args[0])
         self.assertEqual(message['To'],'one@example.invalid')
-        self.assertEqual(message.get_body(('plain',)).get_content().strip(),'Frozen text')
+        self.assertEqual(message.get_body(('plain',)).get_content().strip().splitlines(),
+                         ['Frozen text','','Company mailing address:','42 Fixture Road','Taipei, Taiwan'])
+        self.assertIn('Taipei, Taiwan',message.get_body(('html',)).get_content())
         with closing(self.mail.connect()) as db:
             lead,address,version,authorization=db.execute('SELECT lead_id,email,template_id,authorization_id FROM send_log WHERE lead_id=21').fetchone()
         self.assertEqual((lead,address,version,authorization),(21,'one@example.invalid','test-template@1',approval))

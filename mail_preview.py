@@ -39,7 +39,7 @@ class MailPreview:
     @staticmethod
     def contact(db, merchant):
         map_status = "COALESCE((SELECT 'location_review' FROM dashboard_map_members m WHERE m.merchant_id=r.id AND m.validation_status='location_review' LIMIT 1),r.validation_status)" if db.execute("SELECT 1 FROM sqlite_master WHERE name='dashboard_map_members'").fetchone() else "r.validation_status"
-        row = db.execute(f"""SELECT r.id,r.business_name,q.city,q.state,r.active_city_id,r.phone,r.formatted_address,{map_status} validation_status,r.rejection_reason,r.provider,coalesce(c.email,'') email,
+        row = db.execute(f"""SELECT r.id,r.business_name,q.city,q.state,r.country,r.active_city_id,r.phone,r.formatted_address,{map_status} validation_status,r.rejection_reason,r.provider,coalesce(c.email,'') email,
             coalesce(c.website,r.website,'') website,coalesce(c.notes,'') notes,
             coalesce(w.contact,'') wecom,coalesce(w.stage,'未登记') stage,coalesce(c.version,0) version FROM lead_discovery_results r
             JOIN retail_city_queue q ON q.id=r.active_city_id
@@ -201,7 +201,8 @@ class MailPreview:
                                 '请填写邮件变量 contact_name':'商家缺少联系人姓名'}.get(detail,detail)
                         target='product' if detail.endswith(' product_name') else 'merchant' if detail.endswith(' contact_name') else 'template'
                         record_issue(ValueError(name+' · '+reason),merchant,target)
-                entries.append({**snapshot,'merchant_id':merchant,'city':c['city'],'merchant':name,'to':c['email'],
+                entries.append({**templates.freeze_customer_address(self.store,snapshot,c),
+                                'merchant_id':merchant,'city':c['city'],'merchant':name,'to':c['email'],
                                 'template':snapshot['template_id']+'@'+str(snapshot['version'])})
             if diagnose:
                 if validate:

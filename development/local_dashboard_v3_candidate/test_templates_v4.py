@@ -1,11 +1,13 @@
 import base64
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from email import policy
 from email.parser import BytesParser
@@ -21,6 +23,33 @@ class TemplateWorkspaceTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_mailing_address_details_preserve_legacy_database_and_email_snapshot(self):
+        self.store.mkdir()
+        with closing(sqlite3.connect(self.store / 'template_workspace.sqlite3')) as db, db:
+            db.execute('CREATE TABLE company_mailing_address (id INTEGER PRIMARY KEY, address TEXT NOT NULL)')
+            db.execute("INSERT INTO company_mailing_address VALUES (1, 'Fixture Road, China')")
+        old = templates.mailing_address(self.store)
+        self.assertTrue(old['configured'])
+        self.assertEqual(old['region_label'], '')
+        base = {'subject': 'Fixture', 'body': 'Reply unsubscribe.', 'html': '<p>Reply unsubscribe.</p>'}
+        location = {'country': 'US'}
+        legacy = templates.freeze_customer_address(self.store, base, location)
+        templates.require_customer_address(self.store, legacy, 'US')
+        settings = {'address': 'Fixture Road, China', 'source_address': '原始地址',
+                    'region_label': 'CN.SZ', 'confirmed': True}
+        result = templates.save_mailing_address(self.store, settings)
+        self.assertEqual(templates.mailing_address(self.store), result)
+        with self.assertRaisesRegex(ValueError, '重新生成预览'):
+            templates.require_customer_address(self.store, legacy, 'US')
+        snapshot = templates.freeze_customer_address(self.store, base, location)
+        templates.require_customer_address(self.store, snapshot, 'US')
+        self.assertIn('CN.SZ\nFixture Road, China', snapshot['body'])
+        self.assertIn('CN.SZ<br>Fixture Road, China', snapshot['html'])
+        self.assertNotIn('原始地址', snapshot['html']+snapshot['body'])
+        self.assertIn('Reply unsubscribe.', snapshot['html'])
+        with self.assertRaises(ValueError):
+            templates.save_mailing_address(self.store, {**settings, 'address': 'CN.SZ'})
 
     def test_versions_preserve_prior_content_assets_and_do_not_publish(self):
         raw = b'\x89PNG\r\n\x1a\nfixture-content'

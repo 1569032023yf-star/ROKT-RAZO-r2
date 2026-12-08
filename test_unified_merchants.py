@@ -41,12 +41,13 @@ class UnifiedMerchantsTests(unittest.TestCase):
         self.enterContext(patch('preview.template_qa.settings_from',return_value={}))
         self.scheduler = self.dashboard.mail_scheduler
         self.mail = self.scheduler.mail
+        templates.save_mailing_address(self.mail.store,{'address':'42 Fixture Road\nTaipei, Taiwan','confirmed':True})
         self.workspace = MerchantWorkspace(self.mail,self.root/ARCHIVE_NAME)
         with closing(self.mail.connect()) as db, db:
             db.execute("INSERT INTO system_config(key,value) VALUES('standing_authorization','false')")
             db.execute("INSERT INTO retail_city_queue(id,city,state,priority,timezone) VALUES(1,'Omak','WA',1,'America/Los_Angeles')")
-            db.execute("""INSERT INTO leads(id,store_name,email,status,manual_verified_at,manual_email_source_url)
-                          VALUES(21,'Harbor Quill Books',?,'approved_manual_send','verified','https://harborquillbooks.com')""",
+            db.execute("""INSERT INTO leads(id,store_name,email,state,status,manual_verified_at,manual_email_source_url)
+                          VALUES(21,'Harbor Quill Books',?,'WA','approved_manual_send','verified','https://harborquillbooks.com')""",
                        (CURRENT_EMAIL,))
             db.execute("""INSERT INTO lead_discovery_results(id,active_city_id,business_name,provider,place_id,
                           linked_lead_id,discovered_at,last_seen_at) VALUES(1,1,'Harbor Quill Books','test','1',21,
@@ -354,6 +355,28 @@ class UnifiedMerchantsTests(unittest.TestCase):
                          enrichment={item['merchant_id']:item for item in self.enrichment.snapshot(job)['items']},
                          validate=self.scheduler.prepare)
 
+    def test_reverified_legacy_maps_card_uses_category_between_rating_and_street(self):
+        with closing(self.workspace._archive(write=True)) as archive, archive:
+            for row in archive.execute('SELECT record_id,payload FROM records').fetchall():
+                record = json.loads(row['payload'])
+                raw = record['raw_fields']
+                raw.update(store_type='store',email_verified_on_official_site=0)
+                if row['record_id'] == HISTORICAL:
+                    raw.update(provider='browser_maps',source_url='https://www.google.com/maps/place/Forest+Quill+Books',
+                               primary_type='Forest Quill Books Forest Quill Books 4.5(11) Used book store 51 Main St Closed')
+                archive.execute('UPDATE records SET payload=? WHERE record_id=?',(json.dumps(record),row['record_id']))
+        with self.assertRaisesRegex(ValueError,'完整证据'):
+            self.create([HISTORICAL])
+        job = self.enrichment.submit([HISTORICAL])
+        with patch.object(self.enrichment,'_observe',return_value={'hinted':True,'pages':[
+                {'url':self.raw['official_website'],'text':self.raw['evidence_snippet']}]}):
+            self.enrichment.run_pending(job_id=job)
+        with closing(self.mail.connect()) as db:
+            self.assertEqual(self.scheduler._verified_candidate(db,HISTORICAL,HISTORICAL_EMAIL)['store_type'],'bookstore')
+            db.execute("INSERT INTO suppression_list(email,reason) VALUES(?,'unsubscribed')",(HISTORICAL_EMAIL,))
+            with self.assertRaises(ValueError):
+                self.scheduler._customer(db,HISTORICAL,HISTORICAL_EMAIL,'test',link=True)
+
     @unittest.skipUnless(os.environ.get('ROKT_TEST_CHROME'), 'Set ROKT_TEST_CHROME to test the two browser entrances')
     def test_same_merchant_list_plan_and_refresh_in_both_entrances(self):
         from playwright.sync_api import sync_playwright, expect
@@ -411,6 +434,7 @@ class UnifiedMerchantsTests(unittest.TestCase):
         templates.manage(self.mail.store,{'action':'types','template_id':templates.TEMPLATE_ID,'types':['book']})
         templates.save(self.mail.store,{'revision':0,'html':'<p>Fixture</p>','text':'Fixture','subject':'Fixture'})
         templates.publish(self.mail.store,{'version':1,'expected':None})
+        templates.save_mailing_address(self.mail.store,{'address':'','confirmed':True})
         server = self.enterContext(ThreadingHTTPServer(('127.0.0.1',0),self.handler))
         Thread(target=server.serve_forever,daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -439,11 +463,23 @@ class UnifiedMerchantsTests(unittest.TestCase):
             expect(panel.get_by_role('heading',name='发送计划预览 · 2 封')).to_be_visible()
             expect(panel.get_by_text('暂时无法确认发送安排',exact=False)).to_be_visible()
             expect(panel.get_by_role('button',name='确认安排',exact=True)).to_be_disabled()
+            panel.get_by_role('button',name='设置公司邮寄地址').click()
+            field=page.get_by_label('公司真实邮寄地址',exact=True)
+            expect(field).to_be_visible()
+            expect(page.locator('#mailing-address-status')).to_have_text('待配置')
+            field.fill('42 Fixture Road\nTaipei, Taiwan')
+            page.locator('#mailing-address-confirmed').check()
+            page.get_by_role('button',name='保存公司邮寄地址').click()
+            expect(page.locator('#mailing-address-status')).to_have_text('已配置')
+            page.reload()
+            expect(page.locator('#mailing-address-status')).to_have_text('已配置')
+            expect(field).to_have_value('42 Fixture Road\nTaipei, Taiwan')
+            page.get_by_role('button',name='返回原邮件计划').click()
             with closing(self.mail.connect()) as db, db:
                 self.assertEqual(db.execute('SELECT count(*) FROM dashboard_mail_dispatch').fetchone()[0],0)
                 db.execute("INSERT OR REPLACE INTO system_config(key,value) VALUES ('standing_authorization','true')")
-            page.get_by_text('草稿',exact=True).click()
-            page.get_by_role('button',name='打开草稿',exact=True).click()
+            expect(page.get_by_label('开始日期')).to_have_value(start.isoformat())
+            page.get_by_role('button',name='预览并确认安排',exact=True).click()
             expect(panel.get_by_role('button',name='确认安排',exact=True)).to_be_enabled()
             with page.expect_response(lambda r:r.url.endswith('/api/mail-outreach') and r.request.method=='POST') as response:
                 page.get_by_role('button',name='确认安排',exact=True).click()

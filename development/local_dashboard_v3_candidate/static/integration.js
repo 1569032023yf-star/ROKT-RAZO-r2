@@ -291,10 +291,13 @@ setInterval(refreshOverviewReview,15000);
 
 const workspaceEntry=location.hash.slice(1);
 if(toolTitles[workspaceEntry])openWorkbench(workspaceEntry);
-if(['templates','template-catalog','template-html','template-publish'].includes(workspaceEntry)){
+if(['templates','template-catalog','template-html','template-publish','template-mailing-address'].includes(workspaceEntry)){
   document.querySelector('.nav[data-view="templates"]').click();
   const target=$(workspaceEntry);
-  if(target)window.roktFeedback.focus(target);
+  if(workspaceEntry==='template-mailing-address'){
+    target.open=true;
+    window.roktFeedback.focus(target.querySelector('summary'));
+  }else if(target)window.roktFeedback.focus(target);
 }
 const returnToPlan=document.createElement('button');
 returnToPlan.type='button';returnToPlan.className='secondary';returnToPlan.textContent='返回原邮件计划';
@@ -306,6 +309,9 @@ returnToPlan.onclick=()=>{
   const from=sessionStorage.getItem('rokt-return-to-plan');
   sessionStorage.removeItem('rokt-return-to-plan');
   if(from==='workbench')location.assign('/workbench?view=plans#plans');
-  else openWorkbench('plans');
+  else{
+    if(location.hash==='#template-mailing-address')window.history.replaceState(null,'','#plans');
+    openWorkbench('plans');
+  }
 };
 refreshOverviewReview();

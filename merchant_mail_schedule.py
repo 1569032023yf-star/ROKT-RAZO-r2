@@ -33,13 +33,45 @@ GRACE_SECONDS = 15 * 60
 INTERNAL_GRACE_SECONDS = 60
 CLAIM_SECONDS = 180
 MAILBOX_POLL_SECONDS = 300
-VERSION = 'r2-mail-schedule-3'
+VERSION = 'r2-mail-schedule-5'
 ACCOUNT_DAILY_LIMIT = 20
 ACCOUNT_SEND_ZONE = 'Asia/Taipei'
 EDITABLE = ('scheduled','missed','cancelled','blocked','paused')
 VERIFIED_MAPS_LEAD = 'r2_verified_maps_broad_ready'
 VERIFIED_ARCHIVE_LEAD = 'r2_verified_archived_contact'
 HISTORY_BLOCKS = ('previously_sent','hard_bounced','suppressed','unsubscribed','replied','rejected')
+RECONTACT_SECONDS = 60 * 86400
+
+STORE_TYPE_ALIASES = {
+    'book store': 'bookstore', 'used book store': 'bookstore', 'used bookstore': 'bookstore',
+    'souvenir store': 'gift shop', 'museum shop': 'museum gift shop',
+}
+MAP_RETAIL_TYPE_ALIASES = {'bookstore': 'book_store', 'gift shop': 'gift_shop'}
+
+
+def normalized_outreach_type(value):
+    label = ' '.join(str(value or '').casefold().replace('_', ' ').split())
+    return STORE_TYPE_ALIASES.get(label, label)
+
+
+def archived_maps_store_type(raw, contact):
+    """Read a legacy Maps card's category field between its rating and street."""
+    if raw.get('provider') != 'browser_maps':
+        return ''
+    try:
+        source = urlsplit(raw.get('source_url') or '')
+    except ValueError:
+        return ''
+    if source.scheme != 'https' or source.hostname not in ('www.google.com', 'google.com') or not source.path.startswith('/maps/place/'):
+        return ''
+    name = business_key(contact['business_name'])
+    street = business_key(contact['formatted_address'].split(',')[0])
+    if not re.match(r'^\d+[a-z]? ', street) or not name:
+        return ''
+    card = business_key(raw.get('primary_type') or raw.get('store_type')).replace('\ue934', '').strip()
+    match = re.match(rf'^{re.escape(name)} {re.escape(name)} \d\.\d(?:\([\d,]+\))? (.+?)\s+{re.escape(street)}(?:\s|$)', card)
+    category = normalized_outreach_type(match[1]) if match else ''
+    return category if category in BUSINESS_CATEGORIES else ''
 
 
 def now():
@@ -124,6 +156,10 @@ class Schedule:
                     sent_at INTEGER, server_message_id TEXT, mailbox_checked_at INTEGER,
                     PRIMARY KEY(plan_id,position));
                 CREATE INDEX IF NOT EXISTS dashboard_mail_due ON dashboard_mail_dispatch(status,due);
+                CREATE TABLE IF NOT EXISTS dashboard_mail_dispatch_overrides(
+                    plan_id TEXT NOT NULL, position INTEGER NOT NULL, original_due INTEGER NOT NULL,
+                    original_snapshot TEXT NOT NULL, authorized_due INTEGER NOT NULL,
+                    authorized_at INTEGER NOT NULL, PRIMARY KEY(plan_id,position));
                 CREATE TABLE IF NOT EXISTS dashboard_mail_control(id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL);
                 INSERT OR IGNORE INTO dashboard_mail_control VALUES(1,0);
                 CREATE TABLE IF NOT EXISTS dashboard_merchant_lead_links(
@@ -150,8 +186,9 @@ class Schedule:
         if any(settings.get(key)!=PROFILE[key] for key in profile_keys) or not settings.get('BD_SMTP_PASS'):
             issues.append(('mail-state','请检查本机企业邮箱发送配置'))
         if internal:
-            if (settings.get('BD_TEST_MODE'),settings.get('ROKT_INTERNAL_QA_ENABLED'),
-                    settings.get('BD_TEST_EMAIL'))!=('true','true',TEST_RECIPIENT):
+            if (settings.get('BD_TEST_MODE') not in ('true','false')
+                    or settings.get('ROKT_INTERNAL_QA_ENABLED')!='true'
+                    or settings.get('BD_TEST_EMAIL')!=TEST_RECIPIENT):
                 issues.append(('mail-state','当前配置未允许向指定邮箱发送内部测试'))
         elif settings.get('BD_TEST_MODE')!='false' or policy.get('standing_authorization')!='true':
             issues.append(('mail-state','客户发送需要正式模式及现有正式发送授权'))
@@ -220,6 +257,9 @@ class Schedule:
                     finally:
                         db.execute('ROLLBACK TO diagnosis')
                         db.execute('RELEASE diagnosis')
+                    if lead:
+                        check('template-mailing-address',lambda:templates.require_customer_address(
+                            self.mail.store,entry,templates.customer_region(lead)),group='模板')
                     organization=lead['organization_key'] if lead else ''
                     if organization and organization in organizations:
                         issues.append({**target,'message':entry['merchant']+' 所属机构在本批重复。'})
@@ -253,11 +293,13 @@ class Schedule:
         raw = _raw_payload(row)
         if not isinstance(raw,dict):
             raise ValueError('原始地图回执无法核对。')
+        store_type = normalized_outreach_type(row.get('primary_type'))
+        discovery_type = MAP_RETAIL_TYPE_ALIASES.get(store_type, row.get('primary_type'))
         if (row.get('provider')!='browser_maps' or not row.get('provider_result_id') or row.get('country')!='US'
                 or raw.get('source_url_verified') is not True or raw.get('city_match')!='matched'
                 or not all(row.get(key) for key in ('city','state','formatted_address'))
                 or is_closed_status(row.get('business_status'))
-                or not is_suitable_retail(row['business_name'],row.get('primary_type'),raw.get('types') or [])[0]):
+                or not is_suitable_retail(row['business_name'],discovery_type,raw.get('types') or [])[0]):
             raise ValueError('商家的地图身份或目标行业尚未通过核对。')
         contact = self.mail.contact(db,merchant)
         if (row['city'],row['state'])!=(contact['city'],contact['state']):
@@ -288,9 +330,6 @@ class Schedule:
         candidate = DiscoveryService._candidate_from_row({**row,'website':fields['website']},email=email,
             contact_form_url='',evidence_url=evidence['url'],evidence_snippet=evidence['excerpt'],
             evidence_method='official_page_visible',confidence_score='B',status='new',official_match=True)
-        store_type = (row.get('primary_type') or '').lower().replace('_',' ').strip()
-        if store_type=='book store':
-            store_type = 'bookstore'
         fit = evaluate_broad_outreach({'store_type':store_type,'store_name':candidate['store_name'],
             'email':email,'email_source_type':candidate['email_source_type']})
         if (not fit.broad_outreach_ready or fit.business_category not in BUSINESS_CATEGORIES
@@ -333,6 +372,13 @@ class Schedule:
             checked_category = next((e['value'] for e in official if e.get('field')=='business_category'
                                      and e.get('value') in BUSINESS_CATEGORIES and e.get('excerpt')), None)
             if email_evidence and any(e.get('field')=='identity_city' and e.get('value')==contact['city'] for e in official):
+                if not checked_category:
+                    card_types = {archived_maps_store_type(raw, contact) for raw, _ in versions} - {''}
+                    explicit_types = {normalized_outreach_type(raw.get('store_type') or raw.get('primary_type'))
+                                      for raw, _ in versions} & BUSINESS_CATEGORIES
+                    agreed_types = card_types | explicit_types
+                    if len(agreed_types) == 1:
+                        checked_category = agreed_types.pop()
                 versions = [({**raw,'email_verified_on_official_site':True,'email':email,
                              'email_source_type':'official_page_visible','official_website':checked_site,
                              'store_type':checked_category or raw.get('store_type'),
@@ -359,9 +405,10 @@ class Schedule:
                     or email not in {m.casefold() for m in template_qa.MAILBOX.findall(snippet)}
                     or is_closed_status(raw.get('business_status'))):
                 continue
+            store_type = normalized_outreach_type(raw.get('store_type'))
             candidate = DiscoveryService._candidate_from_row(
-                {**contact, 'website':website, 'primary_type':raw.get('store_type') or '',
-                 'raw_payload':{'store_type':raw.get('store_type') or ''}},
+                {**contact, 'website':website, 'primary_type':store_type,
+                 'raw_payload':{'store_type':store_type}},
                 email=email, contact_form_url='', evidence_url=evidence_url, evidence_snippet=snippet,
                 evidence_method=raw['email_source_type'], confidence_score='B', status='new', official_match=True)
             candidate.update(email_source_type=raw['email_source_type'])
@@ -423,7 +470,7 @@ class Schedule:
         if (archive_id(merchant) or lead['send_eligibility'] in (VERIFIED_MAPS_LEAD,VERIFIED_ARCHIVE_LEAD)) and lead['status']=='new' and lead['review_status']=='pending':
             candidate = candidate or self._verified_candidate(db,merchant,recipient)
             other = cross_check(db,candidate,exclude_lead_id=lead['id'])
-            ready = (other['result']=='new_candidate' and not any(other[key] for key in HISTORY_BLOCKS)
+            ready = (not other['related_leads'] and not any(other[key] for key in HISTORY_BLOCKS if key!='previously_sent')
                      and all(lead[key]==candidate[key] for key in ('email','store_name','city','state',
                          'formatted_address','official_website','organization_key')))
         elif archive_id(merchant):
@@ -436,17 +483,44 @@ class Schedule:
             raise ValueError('此商家当前未达到正式发送资格。')
         if db.execute('''SELECT 1 FROM suppression_list WHERE lower(email)=lower(?)
                 UNION ALL SELECT 1 FROM bounce_log WHERE lead_id=? OR lower(email)=lower(?)
-                UNION ALL SELECT 1 FROM send_log WHERE (lead_id=? OR lower(email)=lower(?)) AND status IN ('sent','bounced')
-                UNION ALL SELECT 1 FROM leads WHERE organization_key<>'' AND organization_key=?
-                    AND organization_first_outreach_sent_at<>''
+                UNION ALL SELECT 1 FROM send_log WHERE (lead_id=? OR lower(email)=lower(?)) AND status='bounced'
                 UNION ALL SELECT 1 FROM dashboard_mail_dispatch WHERE plan_id<>?
                     AND (lead_id=? OR lower(recipient)=lower(?) OR
                          (?<>'' AND lead_id IN (SELECT id FROM leads WHERE organization_key=?)))
-                    AND status IN ('scheduled','sending','accepted','unknown')
-                LIMIT 1''',(recipient,lead['id'],recipient,lead['id'],recipient,lead['organization_key'],
+                    AND status IN ('scheduled','sending','unknown')
+                LIMIT 1''',(recipient,lead['id'],recipient,lead['id'],recipient,
                             plan_id,lead['id'],recipient,lead['organization_key'],lead['organization_key'])).fetchone():
-            raise ValueError('此收件人有拦截记录、历史发送或另一份待执行计划。')
+            raise ValueError('此收件人有禁联、退信、结果不明或另一份待执行计划。')
+        self._check_recontact(db,lead,recipient)
         return lead
+
+    @staticmethod
+    def _check_recontact(db, lead, recipient):
+        scope = (lead['id'], recipient, lead['organization_key'], lead['organization_key'])
+        cutoff = stamp(now()-RECONTACT_SECONDS)
+        if db.execute('''SELECT 1 FROM send_log WHERE status='sent'
+            AND (lead_id=? OR lower(email)=lower(?) OR
+                 (?<>'' AND lead_id IN (SELECT id FROM leads WHERE organization_key=?)))
+            AND (julianday(sent_at) IS NULL OR julianday(sent_at)>julianday(?)) LIMIT 1''',
+            (*scope,cutoff)).fetchone():
+            raise ValueError('距离最近一次成功发送未满 60 天，或发送时间无法确认。')
+        if db.execute('''SELECT 1 FROM reply_log WHERE lead_id=? OR lower(email)=lower(?) OR
+            (?<>'' AND lead_id IN (SELECT id FROM leads WHERE organization_key=?)) LIMIT 1''',scope).fetchone():
+            raise ValueError('已有客户回复，请通过原有往来跟进。')
+        if db.execute('''SELECT 1 FROM dashboard_mail_dispatch d WHERE d.status='accepted'
+            AND (d.lead_id=? OR lower(d.recipient)=lower(?) OR
+                 (?<>'' AND d.lead_id IN (SELECT id FROM leads WHERE organization_key=?)))
+            AND NOT EXISTS (SELECT 1 FROM send_log s WHERE s.status='sent' AND s.message_id=d.message_id)
+            LIMIT 1''',scope).fetchone():
+            raise ValueError('已有发送回执尚未对账，暂不能再次联系。')
+        if lead['organization_key'] and db.execute('''SELECT 1 FROM leads l
+            WHERE l.organization_key=? AND l.organization_first_outreach_sent_at<>''
+            AND (julianday(l.organization_first_outreach_sent_at) IS NULL
+              OR julianday(l.organization_first_outreach_sent_at)>julianday(?)
+              OR NOT EXISTS (SELECT 1 FROM send_log s WHERE s.status='sent'
+                  AND s.lead_id=l.organization_first_outreach_lead_id))
+            LIMIT 1''',(lead['organization_key'],cutoff)).fetchone():
+            raise ValueError('同一机构近期已联系，或历史发送时间尚未对账。')
 
     def prepare(self, db, entries, plan_id, *, record_issue=None):
         if len(entries)>NEW_OUTREACH_TARGET:
@@ -519,6 +593,8 @@ class Schedule:
             else:
                 templates.require_customer_body(entry)
             lead = None if internal else self._customer(db,merchant,recipient,plan_id,link=link)
+            if lead:
+                templates.require_customer_address(self.mail.store,entry,templates.customer_region(lead))
             organization = lead['organization_key'] if lead else ''
             if organization and organization in organizations:
                 raise ValueError('同一机构在这批中有多个收件人，请保留一条。')
@@ -625,10 +701,16 @@ class Schedule:
         return self.status()
 
     def status(self):
-        with closing(self.mail.connect()) as db:
+        with closing(sqlite3.connect(self.mail.path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
             paused = bool(db.execute('SELECT paused FROM dashboard_mail_control WHERE id=1').fetchone()[0])
+            settings=self.settings()
+            authorized=flags(db).get('standing_authorization')=='true'
+            mode=settings.get('BD_TEST_MODE')=='false'
+            gate=self._gate(db,False,settings)
         return {'version':VERSION,'paused':paused,'worker_running':self.heartbeat is not None
                 and now()-self.heartbeat<CLAIM_SECONDS,'worker_error':self.error,'grace_minutes':GRACE_SECONDS//60,
+                'customer_mode':mode,'customer_authorized':authorized,'customer_gate':gate,
+                'company_mailing_address_configured':templates.mailing_address(self.mail.store)['configured'],
                 'internal_grace_seconds':INTERNAL_GRACE_SECONDS}
 
     def attach(self, plans):
@@ -656,6 +738,12 @@ class Schedule:
                 'sent_confirmed':bool(row['server_message_id'])}
 
     def _claim(self, settings, clock):
+        with closing(sqlite3.connect(self.mail.path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+            pending=db.execute("""SELECT 1 FROM dashboard_mail_dispatch
+                WHERE (status='scheduled' AND due<=?) OR (status='sending' AND attempted_at<?) LIMIT 1""",
+                (clock,clock-CLAIM_SECONDS)).fetchone()
+        if not pending:
+            return None
         with closing(self.mail.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute("""UPDATE dashboard_mail_dispatch SET status='missed',reason='已超过允许的发送延迟'
@@ -693,11 +781,13 @@ class Schedule:
                 return {**dict(row),'message_id':message_id}
 
     def _validate_customer(self, db, row, clock):
-        templates.require_customer_body(json.loads(row['snapshot']))
+        entry = json.loads(row['snapshot'])
+        templates.require_customer_body(entry)
         merchant = int(row['merchant']) if row['merchant'].isascii() and row['merchant'].isdigit() else row['merchant']
         lead = self._customer(db,merchant,row['recipient'],row['plan_id'])
         if row['lead_id']!=lead['id']:
             raise ValueError('商家与发送线索的关系已改变。')
+        templates.require_customer_address(self.mail.store,entry,templates.customer_region(lead))
         since = stamp(clock-86400)
         accepted = db.execute('''SELECT count(*) FROM send_log WHERE status='sent' AND
              coalesce(message_type,'new_outreach')='new_outreach' AND julianday(sent_at)>=julianday(?)''',(since,)).fetchone()[0]

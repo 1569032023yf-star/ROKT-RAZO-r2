@@ -1,6 +1,6 @@
 """Bounded outreach activities over the existing merchant and mail scheduler."""
 from collections import Counter
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, time, timedelta
 import json
 import re
@@ -11,7 +11,7 @@ from uuid import UUID, uuid4, uuid5
 from development.local_dashboard_v3_candidate import template_qa, templates
 from inventory_source.timezone_resolver import RESOLVED, resolve_timezone
 from merchant_mail_schedule import (ACCOUNT_DAILY_LIMIT, ACCOUNT_SEND_ZONE, MIN_SEND_DELAY_SECONDS, NEW_OUTREACH_TARGET, TEST_RECIPIENT,
-                                    now, stamp, wall_time, zone)
+                                    customer_attempts_on_account_day, images_for, normalized_outreach_type, now, stamp, wall_time, zone)
 from merchant_workspace import EXCLUDED, archive_id
 import merchant_correspondence
 
@@ -24,6 +24,7 @@ CONTACT_FILTERS = ('','email','missing','social','found','pending','unscheduled'
                    'checked_missing','identity_review','recontact','manual')
 CONTACT_IDENTITY = ('state','formatted_address','phone','website')
 ACTIVE = ('active', 'paused')
+VERIFIED_GENERAL_VERSION = 7
 CATEGORY_NAMES = {
     'toy': {"toy store","game store","board game store","tabletop game store","card game store","puzzle store",
             "family game store","independent toy store","game and hobby store"},
@@ -93,8 +94,8 @@ def matches(row, query):
 
 def merchant_category(row):
     def classify(value):
-        return CATEGORY_BY_NAME.get(' '.join(str(value or '').strip().lower().replace('_',' ').split()))
-    primary=classify(row.get('primary_type'))
+        return CATEGORY_BY_NAME.get(normalized_outreach_type(value))
+    primary=classify(row.get('primary_type')) or classify(row.get('qualified_archive_type'))
     result=(row.get('enrichment') or {}).get('result') or {}
     def official_host(value):
         try:
@@ -225,6 +226,19 @@ class Outreach:
         workspace=self.scheduler.workspace
         return workspace.archive_snapshot(db) if workspace is not None else nullcontext()
 
+    @contextmanager
+    def _qualification_db(self):
+        # Simulated links use a snapshot. Confirmation still checks live data.
+        live_uri = self.mail.path.resolve().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(':memory:',uri=True)) as db:
+            with closing(sqlite3.connect(live_uri,uri=True)) as live:
+                live.backup(db)
+            db.row_factory = sqlite3.Row
+            if self.mail.store is not None:
+                retained = (self.mail.store/'retained_notes.sqlite3').resolve().as_uri()+'?mode=ro'
+                db.execute('ATTACH DATABASE ? AS retained',(retained,))
+            yield db
+
     def _candidates(self, query, excluded=()):
         results, rejected, examples = [],Counter(),[]
         def skip(row, reason):
@@ -234,7 +248,7 @@ class Outreach:
         seen_merchants,seen_email,seen_org = map(set,excluded or ((),(),()))
         rows = sorted(self.rows(),key=lambda row:(row['state'],row['city'],
                                                   row['business_name'].casefold(),str(row['id'])))
-        with closing(self.mail.connect()) as db, self._archive_snapshot(db):
+        with self._qualification_db() as db, self._archive_snapshot(db):
             for row in rows:
                 if not matches(row,query) or str(row['id']) in seen_merchants:
                     continue
@@ -265,7 +279,9 @@ class Outreach:
                 seen_email.add(email)
                 if org:
                     seen_org.add(org)
-                results.append({**row,'recipient':email,'organization':org,'lead_zone':lead['recipient_timezone']
+                results.append({**row,'recipient':email,'organization':org,
+                                'qualified_archive_type':lead['store_type'] if archive_id(row['id']) else '',
+                                'lead_zone':lead['recipient_timezone']
                                 if lead['timezone_status']==RESOLVED else ''})
         return results,dict(rejected),examples
 
@@ -309,6 +325,7 @@ class Outreach:
             zone(name)
             entry={'merchant_id':row['id'],'merchant':row['business_name'],'city':row['city'],
                    'to':row['recipient'],
+                   'recipient_region':templates.customer_region(row),
                    'outreach_identity':{key:row.get(key) or '' for key in CONTACT_IDENTITY}}
             if segmented:
                 category=merchant_category(row)
@@ -347,14 +364,38 @@ class Outreach:
             if segment and snapshot['template_id']!=segment['id']:
                 raise ValueError('模板关联已变化，请重新预览。')
             templates.require_customer_body(snapshot)
+            snapshot=templates.freeze_customer_address(self.mail.store,snapshot,{'country':entry['recipient_region']})
             frozen.append({**item,'entry':{**snapshot,**entry,
                            'template':snapshot['template_id']+'@'+str(snapshot['version'])}})
         return frozen
 
+    def _address_issues(self, slots):
+        issues={}
+        for item in slots:
+            entry=item['entry']
+            try:
+                templates.require_customer_address(self.mail.store,entry,
+                    entry.get('recipient_region') or templates.customer_region(entry.get('outreach_identity',{})))
+            except ValueError as error:
+                issues[str(error)]=None
+        return list(issues)
+
+    def _published_by_category(self, published):
+        fallback = published.get(VERIFIED_GENERAL_VERSION)
+        selected = {}
+        for category in templates.OUTREACH_TYPES:
+            options = [version for version, row in published.items() if category in row['types']]
+            if options:
+                selected[category] = max(options)
+            elif fallback and fallback['template_id'] == templates.TEMPLATE_ID and not fallback['types']:
+                selected[category] = VERIFIED_GENERAL_VERSION
+        return selected
+
     def availability(self):
         clock=now()
-        published={key:True for row in templates.catalog(self.mail.store)
-                   if row['published'] and not row['archived'] for key in row['types']}
+        catalog=templates.catalog(self.mail.store)
+        published=self._published_by_category(
+            {row['published']['version']:row for row in catalog if row['published'] and not row['archived']})
         statistics={}
         self._prepare({'schema':2,'segments':published,'scope':scope({}),'total':0,'allocation':{}},
                       clock,statistics=statistics)
@@ -376,9 +417,9 @@ class Outreach:
         if mode=='single' and (type(value.get('version')) is not int or value['version'] not in published):
             raise ValueError('统一话术需要选择一份当前已发布的模板。')
         segments={}
+        automatic=self._published_by_category(published) if mode=='auto' else {}
         for category in templates.OUTREACH_TYPES:
-            options=[version for version,row in published.items() if category in row['types']]
-            version=value.get('version') if mode=='single' else max(options,default=None)
+            version=value.get('version') if mode=='single' else automatic.get(category)
             if version is not None:
                 segments[category]={'id':published[version]['template_id'],'version':version,'name':published[version]['name']}
         try:
@@ -406,6 +447,7 @@ class Outreach:
                 db.execute('INSERT INTO dashboard_outreach(id,created,status,rules,preview) VALUES(?,?,?,?,?)',
                            (key,clock,'draft',json.dumps(rules,ensure_ascii=False),json.dumps(snapshot,ensure_ascii=False)))
             gates=[message for _,message in self.scheduler._gate_issues(db,False,self.scheduler.settings())]
+            gates.extend(self._address_issues(appointments))
         return self._category_preview(rules,key if appointments else None,statistics,appointments,skipped,gates)
 
     @staticmethod
@@ -442,7 +484,7 @@ class Outreach:
             db.execute("DELETE FROM dashboard_outreach WHERE status='draft' AND created<?",(clock-SELECTION_LIFETIME,))
             db.execute('INSERT INTO dashboard_outreach(id,created,status,rules,preview) VALUES(?,?,?,?,?)',
                        (key,clock,'draft',json.dumps(rules,ensure_ascii=False),json.dumps(snapshot,ensure_ascii=False)))
-            gate=self.scheduler._gate(db,False,self.scheduler.settings())
+            gate=self.scheduler._gate(db,False,self.scheduler.settings()) or next(iter(self._address_issues(appointments)),'')
         return {'id':key,'eligible':len(items),'skipped':skipped,'gate':gate,'rules':rules,
                 'entries':[{'merchant':i['entry']['merchant'],'to':i['entry']['to'],'zone':i['zone'],
                             'when':stamp(i['due'],i['zone']),'account_when':stamp(i['due'],rules['account_zone'])}
@@ -472,11 +514,11 @@ class Outreach:
                 slots.append({**item,'due':due})
         return sorted(slots,key=lambda item:item['due'])
 
-    def _schedule(self, db, key, rules, items, clock, *, reviewed=False):
+    def _schedule(self, db, key, rules, items, clock, *, reviewed=False, address_sha=None):
         with self._archive_snapshot(db):
-            return self._schedule_entries(db,key,rules,items,clock,reviewed)
+            return self._schedule_entries(db,key,rules,items,clock,reviewed,address_sha)
 
-    def _schedule_entries(self, db, key, rules, items, clock, reviewed):
+    def _schedule_entries(self, db, key, rules, items, clock, reviewed, address_sha):
         slots=items if reviewed else self._freeze(rules,self._appointments(db,key,rules,items,clock),allow_deleted=True)
         batch_index=db.execute('SELECT count(*) FROM dashboard_outreach_plans WHERE activity_id=?',(key,)).fetchone()[0]
         added, skipped = 0,Counter()
@@ -504,6 +546,9 @@ class Outreach:
                 try:
                     templates.require_customer_body(entry)
                     lead=self._lead(db,{'id':entry['merchant_id'],'email':entry['to']},plan_id)
+                    templates.require_customer_address(self.mail.store,entry,templates.customer_region(lead))
+                    if address_sha is not None and entry.get('mailing_address_sha256')!=address_sha:
+                        raise ValueError('活动确认后公司邮寄地址已改变，请重新核对活动。')
                     if lead['organization_key']!=item['organization']:
                         raise ValueError('商家机构关联已变化，请重新核对。')
                     self._verify_frozen_contact(db,entry)
@@ -563,6 +608,9 @@ class Outreach:
                 raise ValueError('核对快照已过期，请重新核对。')
             rules=validate_rules(json.loads(row['rules']),clock)
             preview=json.loads(row['preview'])
+            address_issues=self._address_issues(preview['items'])
+            if address_issues:
+                raise ValueError('；'.join(address_issues))
             if rules.get('schema')==2:
                 gate=self.scheduler._gate(db,False,self.scheduler.settings())
                 if gate:
@@ -589,7 +637,8 @@ class Outreach:
             if rules.get('schema')!=2:
                 raise ValueError('旧版活动草稿可以删除后重新安排。')
             return self._category_preview(rules,key,snapshot['statistics'],snapshot['items'],snapshot['skipped'],
-                                          [message for _,message in self.scheduler._gate_issues(db,False,self.scheduler.settings())])
+                                          [message for _,message in self.scheduler._gate_issues(db,False,self.scheduler.settings())]
+                                          + self._address_issues(snapshot['items']))
 
     def control(self, key, action):
         with closing(self.mail.connect()) as db, db:
@@ -623,6 +672,88 @@ class Outreach:
         return db.execute('''SELECT a.* FROM dashboard_outreach a JOIN dashboard_outreach_plans p
                              ON p.activity_id=a.id WHERE p.plan_id=?''',(plan_id,)).fetchone()
 
+    def reissue_confirmed(self, activity_id, expected_count, first_due):
+        """Revise an explicitly reauthorized, untouched activity without adding dispatch rows."""
+        clock = now()
+        if not 1 <= expected_count <= ACCOUNT_DAILY_LIMIT or first_due <= clock:
+            raise ValueError('请确认本次名单数量和未来的发送时间。')
+        last_due = first_due + (expected_count-1)*MIN_SEND_DELAY_SECONDS
+        if stamp(first_due, ACCOUNT_SEND_ZONE)[:10] != stamp(last_due, ACCOUNT_SEND_ZONE)[:10]:
+            raise ValueError('本次发送时间超出同一账户日期。')
+        with closing(self.mail.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            activity = db.execute('SELECT * FROM dashboard_outreach WHERE id=?', (activity_id,)).fetchone()
+            if not activity or activity['status'] != 'active' or self._risk(db, activity_id, clock):
+                raise ValueError('活动不是可执行状态，或仍有风险暂停。')
+            gate = self.scheduler._gate(db, False, self.scheduler.settings())
+            if gate:
+                raise ValueError(gate)
+            rows = db.execute('''SELECT d.* FROM dashboard_mail_dispatch d
+                JOIN dashboard_outreach_plans p USING(plan_id)
+                WHERE p.activity_id=? ORDER BY d.due,d.plan_id,d.position''', (activity_id,)).fetchall()
+            if (len(rows) != expected_count or len({r['merchant'] for r in rows}) != expected_count
+                    or len({r['recipient'].casefold() for r in rows}) != expected_count
+                    or any(r['status'] != 'scheduled' or r['lead_id'] is None
+                           or r['attempted_at'] is not None or r['message_id'] is not None
+                           or r['smtp_code'] is not None or r['server_message_id'] is not None for r in rows)):
+                raise ValueError('名单或发送状态已经变化，必须先核对。')
+            if db.execute('''SELECT 1 FROM dashboard_mail_dispatch d
+                WHERE d.status IN ('scheduled','sending','unknown','pending') AND NOT EXISTS (
+                    SELECT 1 FROM dashboard_outreach_plans p
+                    WHERE p.plan_id=d.plan_id AND p.activity_id=?)''', (activity_id,)).fetchone():
+                raise ValueError('还有其他待执行或结果未核对邮件，暂不能单独执行本批。')
+            rules = json.loads(activity['rules'])
+            # Do not let the earlier opt-in expand this once-only confirmation.
+            rules['include_new'] = False
+            revised = {}
+            organizations = set()
+            results = []
+            for index, row in enumerate(rows):
+                key, position = row['plan_id'], row['position']
+                if key not in revised:
+                    saved = db.execute('SELECT entries FROM dashboard_mail_preview WHERE id=?', (key,)).fetchone()
+                    revised[key] = json.loads(saved['entries'])
+                original = json.loads(row['snapshot'])
+                if original != revised[key][position] or str(original['merchant_id']) != row['merchant'] or original['to'] != row['recipient']:
+                    raise ValueError('发送快照和已保存计划没有对上，请先核对。')
+                if original.get('mailing_address_sha256'):
+                    raise ValueError('此计划已有邮寄地址快照，请先核对，避免重复安排。')
+                due = first_due + index*MIN_SEND_DELAY_SECONDS
+                db.execute('INSERT INTO dashboard_mail_dispatch_overrides VALUES(?,?,?,?,?,?)',
+                           (key,position,row['due'],row['snapshot'],due,clock))
+                reason = ''
+                entry = original
+                try:
+                    lead = self.scheduler._customer(db, original['merchant_id'], row['recipient'], key)
+                    org = lead['organization_key']
+                    if org and org in organizations:
+                        raise ValueError('此机构已在本批的另一封邮件中。')
+                    if customer_attempts_on_account_day(db,due)+len([r for r in results if r['status']=='scheduled']) >= min(ACCOUNT_DAILY_LIMIT,rules['daily']):
+                        raise ValueError('已达到账户或活动当天发送上限。')
+                    clean = {**original, **{field:templates.LEGACY_MAILING_ADDRESS.sub('',original[field])
+                                           for field in ('body','html')}}
+                    entry = templates.freeze_customer_address(self.mail.store,clean,lead)
+                    templates.require_customer_body(entry)
+                    templates.require_published_snapshot(self.mail.store,entry)
+                    candidate = {**dict(row),'snapshot':json.dumps(entry,ensure_ascii=False)}
+                    self._verify_frozen_contact(db,entry)
+                    self.scheduler._validate_customer(db,candidate,clock)
+                    images_for(self.mail.store,entry)
+                    if org:
+                        organizations.add(org)
+                except ValueError as error:
+                    reason = str(error)
+                status = 'blocked' if reason else 'scheduled'
+                db.execute('UPDATE dashboard_mail_dispatch SET snapshot=?,due=?,status=?,reason=? WHERE plan_id=? AND position=?',
+                           (json.dumps(entry,ensure_ascii=False),due,status,reason,key,position))
+                revised[key][position] = entry
+                results.append({'position':position,'plan_id':key,'status':status,'reason':reason,'due':due})
+            for key, entries in revised.items():
+                db.execute('UPDATE dashboard_mail_preview SET entries=? WHERE id=?',(json.dumps(entries,ensure_ascii=False),key))
+                db.execute('UPDATE dashboard_mail_schedules SET revision=revision+1 WHERE plan_id=?',(key,))
+            db.execute('UPDATE dashboard_outreach SET rules=? WHERE id=?',(json.dumps(rules,ensure_ascii=False),activity_id))
+            return results
+
     def reason(self,db,row,clock,*,pause_risk=False):
         activity=self._activity(db,row['plan_id'])
         if not activity:
@@ -636,10 +767,14 @@ class Outreach:
                            (message,activity['id']))
             return message
         rules=json.loads(activity['rules'])
-        local=datetime.fromtimestamp(clock,zone(row['zone']))
-        if (local.weekday()>=5 or not rules['start']<=local.date().isoformat()<=rules['end']
-                or not time.fromisoformat(rules['local_time'])<=local.time()<time(17)):
-            return '当前不在商家当地的核准发送时段'
+        one_time=db.execute('''SELECT 1 FROM dashboard_mail_dispatch_overrides
+            WHERE plan_id=? AND position=? AND authorized_due=? AND authorized_due<=?''',
+            (row['plan_id'],row['position'],row['due'],clock)).fetchone()
+        if not one_time:
+            local=datetime.fromtimestamp(clock,zone(row['zone']))
+            if (local.weekday()>=5 or not rules['start']<=local.date().isoformat()<=rules['end']
+                    or not time.fromisoformat(rules['local_time'])<=local.time()<time(17)):
+                return '当前不在商家当地的核准发送时段'
         account=zone(rules['account_zone'])
         today=datetime.fromtimestamp(clock,account).date()
         bound=int(datetime.combine(today,time(),account).timestamp())
@@ -702,6 +837,12 @@ class Outreach:
                      JOIN dashboard_outreach_plans p USING(plan_id) LEFT JOIN leads l ON l.id=d.lead_id
                      WHERE p.activity_id=?''',(key,)).fetchall()
             db.execute('UPDATE dashboard_outreach SET next_scan=? WHERE id=?',(clock+SCAN_SECONDS,key))
+        if not previous:
+            return
+        previous_entries=[{'entry':json.loads(item[3])} for item in previous]
+        if self._address_issues(previous_entries):
+            return
+        address_sha=previous_entries[0]['entry']['mailing_address_sha256']
         if len(previous)>=rules['total'] or datetime.fromtimestamp(clock,zone(rules['account_zone'])).date()>date.fromisoformat(rules['end'])+timedelta(days=1):
             return
         excluded=tuple([r[i] for r in previous if r[i]] for i in range(3))
@@ -713,7 +854,7 @@ class Outreach:
             db.execute('BEGIN IMMEDIATE')
             latest=db.execute('SELECT status FROM dashboard_outreach WHERE id=?',(key,)).fetchone()
             if latest['status']=='active' and not self.scheduler._gate(db,False,self.scheduler.settings()):
-                self._schedule(db,key,rules,items,clock)
+                self._schedule(db,key,rules,items,clock,address_sha=address_sha)
 
     def list(self):
         summary=[]

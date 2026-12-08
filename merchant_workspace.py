@@ -543,8 +543,7 @@ def with_public_contact(row):
     """Project verified fields already saved with the task onto untouched contact fields."""
     item = row.get('enrichment') or {}
     result = item.get('result') or {}
-    if (not (type(row.get('id')) is int or archive_id(row.get('id'))) or
-            (type(row.get('id')) is int and row.get('version') != 0)
+    if (not (type(row.get('id')) is int or archive_id(row.get('id')))
             or row.get('validation_status') in EXCLUDED or item.get('state') not in ('complete','no_public_email')
             or result.get('retained_verified_result') or result.get('confidence') != 'matched_public_business'
             or any(result.get(k,'') != (row.get(f) or '') for k,f in (
@@ -564,6 +563,10 @@ def with_public_contact(row):
     website, email = result.get('website'), result.get('email')
     domain = host(website)
     existing_domain = host(row.get('website'))
+    saved = row.get('email')
+    if type(row.get('id')) is int and row.get('version') != 0 and not (
+            saved and existing_domain and text(saved).casefold() == text(email).casefold()):
+        return row
     if not domain or (existing_domain and domain != existing_domain):
         return row
     proven = {e.get('field') for e in result.get('evidence',[]) if isinstance(e,dict)
@@ -573,10 +576,9 @@ def with_public_contact(row):
         return row
     projected = {**row,'website':row.get('website') or website,'public_website_saved':True,
                  'verified_website':website}
-    saved = row.get('email')
     if ((not saved and row.get('version')==0 or saved and
          text(saved).casefold()==text(email).casefold()) and item['state']=='complete' and 'email' in proven
             and re.fullmatch(r'[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+',text(email))):
-        projected.update(email=email, public_email_saved=True)
+        projected.update(email=saved or email, public_email_saved=True)
     return projected
 

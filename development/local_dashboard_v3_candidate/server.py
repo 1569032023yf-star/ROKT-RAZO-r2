@@ -353,6 +353,8 @@ def handler(app):
                     result = app.draft()
                 elif parsed.path == '/api/templates':
                     result = templates.read(app.store,one('id',templates.TEMPLATE_ID))
+                elif parsed.path == '/api/template-mailing-address':
+                    result = templates.mailing_address(app.store)
                 elif parsed.path == '/api/template-delete-impact':
                     with closing(sqlite3.connect(app.db.resolve().as_uri()+'?mode=ro',uri=True)) as db:
                         result=templates.delete_impact(app.store,int(one('version')),db)
@@ -396,6 +398,11 @@ def handler(app):
                     result = app.save_draft(value)
                 elif self.path == '/api/template-save':
                     result = templates.save(app.store, value)
+                elif self.path == '/api/template-mailing-address':
+                    try:
+                        result = templates.save_mailing_address(app.store,value)
+                    except ValueError as error:
+                        return self.send(400,{'error':str(error)})
                 elif self.path == '/api/template-publish':
                     result = templates.publish(app.store, value)
                 elif self.path == '/api/template-manage':

@@ -131,6 +131,9 @@ def mail_settings(path):
 
 def save_profile(path):
     profile = {**PROFILE, 'ROKT_MAIL_WINDOWS_CREDENTIAL': ACCOUNT}
+    mode = file_settings(path).get('BD_TEST_MODE')
+    if mode in ('true','false'):
+        profile['BD_TEST_MODE'] = mode
     previous = path.read_text(encoding='utf-8-sig').splitlines() if path.exists() else []
     retained = [line for line in previous if line.partition('=')[0].strip() not in (*profile, *PASSWORD_KEYS)]
     lines = [*retained, *(f'{key}={value}' for key, value in profile.items())]
@@ -148,7 +151,8 @@ def check_connections(settings):
     if not settings:
         print('尚未保存本机邮箱配置。', flush=True)
         return False
-    if any(settings.get(key) != value for key, value in PROFILE.items()):
+    if (settings.get('BD_TEST_MODE') not in ('true','false')
+            or any(settings.get(key) != value for key, value in PROFILE.items() if key != 'BD_TEST_MODE')):
         print('配置与指定账号、服务器或内部测试范围不一致。', flush=True)
         return False
     if not all(settings.get(key) for key in PASSWORD_KEYS):

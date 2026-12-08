@@ -12,6 +12,7 @@ from email.message import EmailMessage
 from email import policy
 from email.utils import format_datetime, make_msgid
 from uuid import uuid4
+from inventory_source.timezone_resolver import SPLIT_TZ_STATES, STATE_DEFAULT_TZ
 
 TEMPLATE_ID = 'rokt-local-main'
 MAX_IMAGE = 2_000_000
@@ -19,6 +20,110 @@ CID_PATTERN = re.compile(r'cid:([0-9a-f]{64})@rokt-local', re.I)
 VARIABLES = re.compile(r'\{\{\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*\}\}')
 EXAMPLES = {'merchant_name': 'Example Toy Store', 'contact_name': 'Alex', 'product_name': 'ROKT & RAZO'}
 BODY_PLACEHOLDER = re.compile(r'\bREPLACE_WITH_[A-Z0-9_]+\b', re.I)
+LEGACY_MAILING_ADDRESS = re.compile(r'\bREPLACE_WITH_VERIFIED_COMPANY_MAILING_ADDRESS\b', re.I)
+US_STATES = frozenset(STATE_DEFAULT_TZ) | SPLIT_TZ_STATES | {'DC'}
+MAILING_ADDRESS_REQUIRED = '公司真实邮寄地址尚未配置，无法安排美国客户商业邮件。请到「我的邮件模板」设置公司邮寄地址。'
+
+
+def mailing_address(store):
+    path = store / 'template_workspace.sqlite3' if store is not None else None
+    if path is None or not path.is_file():
+        return _mailing_address_record(None, None)
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as conn:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('company_mailing_address','company_mailing_address_details')")}
+        row = conn.execute('SELECT address FROM company_mailing_address WHERE id=1').fetchone() if 'company_mailing_address' in tables else None
+        details = conn.execute('SELECT source_address, region_label FROM company_mailing_address_details WHERE id=1').fetchone() if row and 'company_mailing_address_details' in tables else None
+    return _mailing_address_record(row, details)
+
+
+def _mailing_address_record(row, details):
+    return {'configured': bool(row), 'address': row[0] if row else '',
+            'source_address': details[0] if details else '', 'region_label': details[1] if details else ''}
+
+
+def save_mailing_address(store, value):
+    if (not {'address', 'confirmed'} <= set(value) <= {'address', 'confirmed', 'source_address', 'region_label'}
+            or not isinstance(value['address'], str) or value['confirmed'] is not True):
+        raise ValueError('请确认填写的地址是真实、有效、可合法使用的实体邮寄地址，或确认清除现有地址。')
+    address = '\n'.join(line.strip() for line in value['address'].strip().splitlines() if line.strip())
+    if address and (len(address) > 500 or not any(char.isalnum() for char in address)
+                    or re.fullmatch(r'[^\s@]+@[^\s@]+',address) or re.search(r'\b(?:https?://|mailto:)',address,re.I)
+                    or BODY_PLACEHOLDER.search(address) or '{{' in address or '}}' in address
+                    or any(not char.isprintable() and char != '\n' for char in address)):
+        raise ValueError('请填写完整的公司邮寄地址和所在国家或地区，最多 500 个字符。')
+    source = value.get('source_address', '')
+    label = value.get('region_label', '')
+    if (not isinstance(source, str) or len(source) > 500 or BODY_PLACEHOLDER.search(source)
+            or any(not char.isprintable() and char not in '\r\n' for char in source)):
+        raise ValueError('中文原始地址最多 500 个字符，请填写实际地址。')
+    if not isinstance(label, str) or len(label.strip()) > 24 or not re.fullmatch(r'(?:[A-Z0-9]+(?:[.-][A-Z0-9]+)*)?', label.strip()):
+        raise ValueError('地区标识请使用最多 24 个大写字母、数字及分隔符，例如 CN.SZ。')
+    source, label = source.strip(), label.strip()
+    if address and ((label and address.upper() == label) or re.fullmatch(r'[A-Z]{2}[.-][A-Z0-9]+', address.upper())):
+        raise ValueError('请填写完整邮寄地址，地区标识不能替代邮寄地址。')
+    with closing(_connect(store)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        previous = conn.execute('SELECT address FROM company_mailing_address WHERE id=1').fetchone()
+        if address:
+            conn.execute('INSERT OR REPLACE INTO company_mailing_address VALUES(1,?)', (address,))
+            if previous and previous[0] == address:
+                details = conn.execute('SELECT source_address, region_label FROM company_mailing_address_details WHERE id=1').fetchone()
+                if details:
+                    source = source if 'source_address' in value else details[0]
+                    label = label if 'region_label' in value else details[1]
+            conn.execute('INSERT OR REPLACE INTO company_mailing_address_details VALUES(1,?,?)', (source,label))
+        else:
+            conn.execute('DELETE FROM company_mailing_address WHERE id=1')
+            conn.execute('DELETE FROM company_mailing_address_details WHERE id=1')
+    return _mailing_address_record((address,) if address else None, (source,label) if address else None)
+
+
+def customer_region(location):
+    country = (location.get('country') or '').strip().upper()
+    if country:
+        return 'US' if country in ('US', 'USA', 'UNITED STATES', 'UNITED STATES OF AMERICA') else country
+    # Older records in this US-only workspace stored the postal state but no country.
+    return 'US' if (location.get('state') or '').strip().upper() in US_STATES else ''
+
+
+def _display_mailing_address(settings):
+    return '\n'.join(filter(None, (settings['region_label'], settings['address']))) if settings['configured'] else ''
+
+
+def _mailing_footer(address):
+    lines = '<br>'.join(html_module.escape(line) for line in address.splitlines())
+    return '\n\nCompany mailing address:\n'+address, '<p>Company mailing address:<br>'+lines+'</p>'
+
+
+def freeze_customer_address(store, entry, location):
+    region = customer_region(location)
+    entry = {**entry, 'recipient_region': region}
+    if region != 'US':
+        return entry
+    address = _display_mailing_address(mailing_address(store))
+    if not address:
+        return entry
+    text, html = _mailing_footer(address)
+    body_end = re.search(r'</body\s*>', entry['html'], re.I)
+    index = body_end.start() if body_end else len(entry['html'])
+    return {**entry, 'body': entry['body'].rstrip()+text,
+            'html': entry['html'][:index]+html+entry['html'][index:],
+            'mailing_address_sha256': hashlib.sha256(address.encode()).hexdigest()}
+
+
+def require_customer_address(store, entry, region):
+    if region != 'US':
+        raise ValueError('该商家所在地的商业邮件规则尚未配置或地区未确认，暂时无法安排发送。')
+    address = _display_mailing_address(mailing_address(store))
+    if not address:
+        raise ValueError(MAILING_ADDRESS_REQUIRED)
+    text, html = _mailing_footer(address)
+    if (entry.get('recipient_region') != region
+            or entry.get('mailing_address_sha256') != hashlib.sha256(address.encode()).hexdigest()
+            or not entry['body'].endswith(text) or html not in entry['html']):
+        raise ValueError('此邮件快照没有当前已确认的公司邮寄地址。请重新生成预览并确认安排。')
 
 
 def require_customer_body(entry):
@@ -32,6 +137,15 @@ def require_customer_body(entry):
         raise ValueError('邮件正文仍有未填写的占位符，请补全内容，保存新版本后重新生成计划。')
     if VARIABLES.search(content+'\n'+entry.get('subject','')) or re.search(r'\{(?:store_name|merchant_name|contact_name|product_name)\}',content):
         raise ValueError('模板变量还没有替换成实际内容，请在模板中重新插入变量，再生成计划。')
+
+
+def require_published_snapshot(store, entry):
+    path = store / 'template_workspace.sqlite3'
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as conn:
+        published = conn.execute('''SELECT 1 FROM template_publication_history
+            WHERE template_id=? AND version=?''', (entry['template_id'], entry['version'])).fetchone()
+    if not published:
+        raise ValueError('原邮件没有可核对的模板发布回执。')
 
 
 OUTREACH_TYPES = {
@@ -62,6 +176,10 @@ def _connect(store):
         asset_ids TEXT NOT NULL, PRIMARY KEY(template_id, version));
       CREATE TABLE IF NOT EXISTS template_assets (
         asset_id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS company_mailing_address (
+        id INTEGER PRIMARY KEY CHECK(id=1), address TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS company_mailing_address_details (
+        id INTEGER PRIMARY KEY CHECK(id=1), source_address TEXT NOT NULL, region_label TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS template_publication (
         template_id TEXT PRIMARY KEY, version INTEGER NOT NULL, published_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS template_deleted_versions (
@@ -389,8 +507,8 @@ def render(store, version, variables, *, allow_deleted=False):
         if row is None:
             raise ValueError('unknown template version')
         subject = substitute(row['subject'])
-        body = substitute(row['text_body'])
-        html = substitute(row['html'], html=True)
+        body = substitute(LEGACY_MAILING_ADDRESS.sub('', row['text_body']))
+        html = substitute(LEGACY_MAILING_ADDRESS.sub('', row['html']), html=True)
         if not subject.strip() or not body.strip() or not html.strip():
             raise ValueError('subject, HTML and text are required')
         if any(c in subject for c in '\r\n'):

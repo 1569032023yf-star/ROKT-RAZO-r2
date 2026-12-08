@@ -42,7 +42,7 @@ def qa_state(store, inventory, settings):
     tls = (settings.get('BD_SMTP_SSL','true').lower() == 'true'
            and settings.get('BD_SMTP_PORT','465') == '465')
     recipient_configured = bool(MAILBOX.fullmatch(settings.get('BD_TEST_EMAIL','')))
-    allowed = (settings.get('ROKT_INTERNAL_QA_ENABLED') == 'true' and settings.get('BD_TEST_MODE') == 'true')
+    allowed = (settings.get('ROKT_INTERNAL_QA_ENABLED') == 'true' and settings.get('BD_TEST_MODE') in ('true','false'))
     paused = sending_paused(inventory) or not allowed
     with closing(templates._connect(store)) as conn:
         dry_runs = conn.execute('SELECT count(*) FROM template_dry_runs').fetchone()[0]

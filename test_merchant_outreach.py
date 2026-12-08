@@ -21,6 +21,7 @@ class OutreachTests(unittest.TestCase):
         self.mail = MailPreview(tasks.path,store=root/'dashboard')
         self.settings = {**PROFILE,'BD_SMTP_PASS':'fixture','BD_IMAP_PASS':'fixture','BD_TEST_MODE':'false'}
         self.scheduler = Schedule(self.mail,lambda:self.settings)
+        templates.save_mailing_address(self.mail.store,{'address':'42 Fixture Road\nTaipei, Taiwan','confirmed':True})
         self.rows = []
         self.activity = self.scheduler.outreach = Outreach(self.scheduler,lambda:self.rows)
         self.moment = wall_time('2026-12-04T12:00','Asia/Taipei','')
@@ -40,9 +41,9 @@ class OutreachTests(unittest.TestCase):
             db.execute("INSERT OR IGNORE INTO retail_city_queue(id,city,state,priority,timezone) VALUES(?,?,?,?,?)",
                        (index,city,state,1,tz))
             city_id=db.execute('SELECT id FROM retail_city_queue WHERE city=? AND state=?',(city,state)).fetchone()[0]
-            db.execute("""INSERT INTO leads(id,store_name,email,status,manual_verified_at,manual_email_source_url,
-                         recipient_timezone,timezone_status) VALUES(?,?,?,'approved_manual_send','fixture',
-                         'https://example.invalid',?,'RESOLVED')""",(index,name,email,tz))
+            db.execute("""INSERT INTO leads(id,store_name,email,state,status,manual_verified_at,manual_email_source_url,
+                         recipient_timezone,timezone_status) VALUES(?,?,?,?,'approved_manual_send','fixture',
+                         'https://example.invalid',?,'RESOLVED')""",(index,name,email,state,tz))
             db.execute("""INSERT INTO lead_discovery_results(id,active_city_id,business_name,provider,place_id,
                         linked_lead_id,discovered_at,last_seen_at) VALUES(?,?,?,'test',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
                        (index,city_id,name,str(index),index))
@@ -65,6 +66,13 @@ class OutreachTests(unittest.TestCase):
             templates.publish(self.mail.store,{'version':version,'expected':None})
             mapping[key]=(tid, version,name)
         return mapping
+
+    def test_auto_prefers_specific_template_over_verified_general_version(self):
+        general = {'template_id':templates.TEMPLATE_ID,'types':[]}
+        gift = {'template_id':'gift-template','types':['gift']}
+        self.assertEqual(self.activity._published_by_category({7:general,6:gift}),
+                         {category:6 if category=='gift' else 7 for category in templates.OUTREACH_TYPES})
+        self.assertEqual(self.activity._published_by_category({8:general,6:gift}),{'gift':6})
 
     def add_categories(self):
         types=['Toy store','Book store','Gift shop','Museum shop']
@@ -105,7 +113,7 @@ class OutreachTests(unittest.TestCase):
             entry=json.loads(row['snapshot'])
             tid,version,label=mapping[entry['outreach_category']]
             self.assertEqual((entry['template_id'],entry['version']),(tid,version))
-            self.assertEqual(entry['body'],label)
+            self.assertEqual(entry['body'].split('\n\n',1)[0],label)
             self.assertIn('<p>'+label+'</p>',entry['html'])
         self.activity.control(review['id'],'cancel')
         self.assertEqual(self.activity.list()[0]['status'],'cancelled')
@@ -139,14 +147,67 @@ class OutreachTests(unittest.TestCase):
             db.execute("INSERT OR REPLACE INTO system_config(key,value) VALUES('standing_authorization','true')")
         self.scheduler.control(False)
 
-    def test_activity_preview_rejects_unfilled_mailing_address(self):
+    def test_activity_preview_strips_legacy_marker_but_requires_company_address(self):
         self.add(1)
+        self.authorize_fixture()
         templates.save(self.mail.store,{'revision':1,'subject':'Test','text':'Hello',
             'html':'<p>REPLACE_WITH_VERIFIED_COMPANY_MAILING_ADDRESS</p>'})
         templates.publish(self.mail.store,{'version':2,'expected':1})
-        with self.assertRaisesRegex(ValueError,'公司实际邮寄地址'):
-            self.activity.review(self.rules(version=2))
+        templates.save_mailing_address(self.mail.store,{'address':'','confirmed':True})
+        request={'total':1,'start':'2026-12-07','mode':'single','version':2}
+        review=self.activity.review_categories(request)
+        self.assertIn('公司真实邮寄地址尚未配置',review['gate'])
+        self.assertNotIn('REPLACE_WITH_',review['categories'][1]['preview']['html'])
+        with self.assertRaisesRegex(ValueError,'公司真实邮寄地址尚未配置'):
+            self.activity.confirm(review['id'])
         self.assertFalse(self.dispatch())
+        templates.save_mailing_address(self.mail.store,{'address':'42 Fixture Road\nTaipei, Taiwan','confirmed':True})
+        with self.assertRaisesRegex(ValueError,'重新生成'):
+            self.activity.confirm(review['id'])
+        new=self.activity.review_categories(request)
+        self.assertEqual(self.activity.confirm(new['id'])['scheduled'],1)
+        original=json.loads(self.dispatch()[0]['snapshot'])
+        self.assertTrue(original['body'].endswith('Taipei, Taiwan'))
+        self.assertIn('Taipei, Taiwan',original['html'])
+
+    def test_reissue_only_existing_dispatch_and_keep_original_snapshot(self):
+        self.add(1)
+        self.add(2)
+        self.authorize_fixture()
+        review = self.activity.review_categories({'total':2,'start':'2026-12-07','mode':'single','version':1,
+                                                   'include_new':True})
+        self.assertEqual(self.activity.confirm(review['id'])['scheduled'],2)
+        original = self.dispatch()
+        footer_text, footer_html = templates._mailing_footer('42 Fixture Road\nTaipei, Taiwan')
+        with closing(self.mail.connect()) as db, db:
+            entries = []
+            for row in original:
+                entry = json.loads(row['snapshot'])
+                entry.pop('mailing_address_sha256')
+                entry['body'] = entry['body'].removesuffix(footer_text)
+                entry['html'] = entry['html'].replace(footer_html,'')
+                row['snapshot'] = json.dumps(entry)
+                entries.append(entry)
+                db.execute('UPDATE dashboard_mail_dispatch SET snapshot=? WHERE plan_id=? AND position=?',
+                           (row['snapshot'],row['plan_id'],row['position']))
+            db.execute('UPDATE dashboard_mail_preview SET entries=? WHERE id=?',
+                       (json.dumps(entries),original[0]['plan_id']))
+            db.execute("INSERT INTO suppression_list(email,reason) VALUES('book2@example.invalid','unsubscribed')")
+        templates.save_mailing_address(self.mail.store,{'address':'Fixture Road, China','confirmed':True,'region_label':'CN.SZ'})
+        due = self.moment+60
+        result = self.activity.reissue_confirmed(review['id'],2,due)
+        self.assertEqual([r['status'] for r in result],['scheduled','blocked'])
+        updated = self.dispatch()
+        self.assertEqual([r['plan_id'] for r in original],[r['plan_id'] for r in updated])
+        with closing(self.mail.connect()) as db:
+            self.assertEqual([r[0] for r in db.execute(
+                'SELECT original_snapshot FROM dashboard_mail_dispatch_overrides ORDER BY position')],
+                [r['snapshot'] for r in original])
+            self.assertFalse(json.loads(db.execute('SELECT rules FROM dashboard_outreach').fetchone()[0])['include_new'])
+            self.assertTrue(self.activity.reason(db,updated[0],due-1))
+            self.assertFalse(self.activity.reason(db,updated[0],due))
+        with self.assertRaises(ValueError):
+            self.activity.reissue_confirmed(review['id'],2,due+10)
 
     def test_snapshot_crosses_pages_and_one_confirmation_creates_frozen_batches(self):
         for index in range(1,50):

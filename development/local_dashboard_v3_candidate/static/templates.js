@@ -67,6 +67,43 @@ let currentTemplate=sessionStorage.getItem('rokt-open-template')||'';
 const assetCache = new Map();
 const examples = {merchant_name: 'Example Toy Store', contact_name: 'Alex', product_name: 'ROKT & RAZO'};
 const sample = s => s.replace(/\{\{\s*(merchant_name|contact_name|product_name)\s*\}\}/g, (_, key) => examples[key]);
+const sampleBody = s => sample(s).replace(/\bREPLACE_WITH_VERIFIED_COMPANY_MAILING_ADDRESS\b/gi,'');
+function showMailingAddress(state){
+  $('mailing-address-status').textContent=state.configured?'已配置':'待配置';
+  $('mailing-address-input').value=state.address;
+  $('mailing-address-source').value=state.source_address;
+  $('mailing-address-region').value=state.region_label;
+  $('mailing-address-confirmed').checked=false;
+  for(const id of ['mailing-address-input','mailing-address-source','mailing-address-region','mailing-address-confirmed','mailing-address-save'])$(id).disabled=false;
+}
+async function readMailingAddress(){
+  try{
+    showMailingAddress(await api('/api/template-mailing-address'));
+    $('mailing-address-message').textContent='';
+  }catch(error){
+    $('mailing-address-status').textContent='读取失败';
+    $('mailing-address-message').textContent='无法读取地址设置。请关闭并重新打开此设置。'+error.message;
+  }
+}
+$('template-mailing-address').addEventListener('toggle',()=>{
+  if($('template-mailing-address').open)readMailingAddress();
+});
+$('mailing-address-form').onsubmit=async event=>{
+  event.preventDefault();
+  const input=$('mailing-address-input'), button=$('mailing-address-save');
+  button.disabled=true;
+  try{
+    const result=await post('/api/template-mailing-address',{
+      address:input.value,source_address:$('mailing-address-source').value,
+      region_label:$('mailing-address-region').value,confirmed:$('mailing-address-confirmed').checked});
+    showMailingAddress(result);
+    $('mailing-address-message').textContent=result.configured
+      ?'已保存。新生成的美国客户邮件会在正文末尾显示此地址。已有计划需要重新预览和确认。'
+      :'已清除公司邮寄地址。美国客户商业邮件将被阻止。';
+  }catch(error){$('mailing-address-message').textContent=error.message;}
+  finally{button.disabled=false;}
+};
+readMailingAddress();
 function selectTemplatePane(pane){
   $('template-edit-pane').hidden=pane!=='edit';
   $('template-preview-pane').hidden=pane!=='preview';
@@ -96,6 +133,7 @@ $('template-edit').onclick=()=>{
 };
 document.addEventListener('rokt-template-focus',event=>{
   if(['template-html','template-text','template-subject'].includes(event.detail))selectTemplatePane('edit');
+  if(event.detail==='template-mailing-address')$('template-mailing-address').open=true;
 });
 function templateControls() {
   const locked = !templateLoaded || templateLoading || templateSaving || templateUploading;
@@ -213,8 +251,8 @@ async function templatePreview() {
   const sequence = ++previewSequence;
   templateImageList(sequence);
   $('template-preview-subject').textContent = sample($('template-subject').value);
-  $('template-preview-text').textContent = sample($('template-text').value);
-  let html = sample($('template-html').value);
+  $('template-preview-text').textContent = sampleBody($('template-text').value);
+  let html = sampleBody($('template-html').value);
   const ids = [...new Set([...html.matchAll(/cid:([0-9a-f]{64})@rokt-local/gi)].map(x => x[1].toLowerCase()))];
   for (const id of ids) {
     try {
